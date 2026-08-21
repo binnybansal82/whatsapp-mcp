@@ -794,6 +794,23 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for lightweight liveness/session status — used by CoS watchdog
+	http.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		connected := client.IsConnected()
+		loggedIn := client.IsLoggedIn()
+		jid := ""
+		if client.Store != nil && client.Store.ID != nil {
+			jid = client.Store.ID.String()
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"ok":        connected && loggedIn,
+			"connected": connected,
+			"logged_in": loggedIn,
+			"jid":       jid,
+		})
+	})
+
 	// Start the server
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
