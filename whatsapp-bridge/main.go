@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // Message represents a chat message for our client
@@ -50,12 +52,12 @@ type MessageStore struct {
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(storeDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
 	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", "file:store/messages.db?_foreign_keys=on")
+	db, err := sql.Open("sqlite3", fmt.Sprintf("file:%s/messages.db?_foreign_keys=on", storeDir))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
 	}
@@ -105,7 +107,10 @@ func (store *MessageStore) Close() error {
 // Store a chat in the database
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
 	_, err := store.db.Exec(
-		"INSERT OR REPLACE INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)",
+		`INSERT INTO chats (jid, name, last_message_time, locked) VALUES (?, ?, ?, 0)
+		 ON CONFLICT(jid) DO UPDATE SET
+		   name = excluded.name,
+		   last_message_time = excluded.last_message_time`,
 		jid, name, lastMessageTime,
 	)
 	return err
@@ -121,10 +126,24 @@ func (store *MessageStore) UpdateChatName(jid, name string) error {
 
 func (store *MessageStore) SetChatLocked(jid string, locked bool) error {
 	_, err := store.db.Exec(
-		"UPDATE chats SET locked = ? WHERE jid = ?",
-		locked, jid,
+		`INSERT INTO chats (jid, locked) VALUES (?, ?)
+		 ON CONFLICT(jid) DO UPDATE SET locked = excluded.locked`,
+		jid, locked,
 	)
 	return err
+}
+
+// resolveToPN maps a @lid JID to the phone-number JID when the mapping exists.
+// Live messages, history, and lock events must all use the same chat key.
+func resolveToPN(client *whatsmeow.Client, jid types.JID) types.JID {
+	if client == nil || jid.Server != "lid" {
+		return jid
+	}
+	pn, err := client.Store.LIDs.GetPNForLID(context.Background(), jid)
+	if err == nil && !pn.IsEmpty() {
+		return pn
+	}
+	return jid
 }
 
 // Store a message in the database
@@ -136,9 +155,17 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 	}
 
 	_, err := store.db.Exec(
-		`INSERT OR REPLACE INTO messages 
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length) 
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO messages
+		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id, chat_jid) DO UPDATE SET
+			content = CASE
+				WHEN (messages.content IS NULL OR messages.content = '')
+					AND excluded.content IS NOT NULL
+					AND excluded.content != ''
+				THEN excluded.content
+				ELSE messages.content
+			END`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)
 	return err
@@ -201,11 +228,36 @@ func extractTextContent(msg *waProto.Message) string {
 	// Try to get text content
 	if text := msg.GetConversation(); text != "" {
 		return text
-	} else if extendedText := msg.GetExtendedTextMessage(); extendedText != nil {
-		return extendedText.GetText()
+	}
+	if extendedText := msg.GetExtendedTextMessage(); extendedText != nil {
+		if text := extendedText.GetText(); text != "" {
+			return text
+		}
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		if cap := img.GetCaption(); cap != "" {
+			return cap
+		}
+	}
+	if vid := msg.GetVideoMessage(); vid != nil {
+		if cap := vid.GetCaption(); cap != "" {
+			return cap
+		}
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		if cap := doc.GetCaption(); cap != "" {
+			return cap
+		}
+	}
+	// History sync may still wrap documents this way; live events are usually unwrapped already.
+	if dwc := msg.GetDocumentWithCaptionMessage(); dwc != nil {
+		if inner := dwc.GetMessage(); inner != nil && inner != msg {
+			if cap := extractTextContent(inner); cap != "" {
+				return cap
+			}
+		}
 	}
 
-	// For now, we're ignoring non-text messages
 	return ""
 }
 
@@ -296,6 +348,29 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			mediaType = whatsmeow.MediaVideo
 			mimeType = "video/quicktime"
 
+		// Named document types
+		case "pdf":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/pdf"
+		case "docx":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+		case "xlsx":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+		case "pptx":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+		case "doc":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/msword"
+		case "xls":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/vnd.ms-excel"
+		case "ppt":
+			mediaType = whatsmeow.MediaDocument
+			mimeType = "application/vnd.ms-powerpoint"
+
 		// Document types (for any other file type)
 		default:
 			mediaType = whatsmeow.MediaDocument
@@ -309,6 +384,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 
 		fmt.Println("Media uploaded", resp)
+		fmt.Printf("Media mimetype=%s file=%s\n", mimeType, mediaPath[strings.LastIndex(mediaPath, "/")+1:])
 
 		// Create the appropriate message type based on media type
 		switch mediaType {
@@ -367,6 +443,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
 				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				FileName:      proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -425,17 +502,59 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 			doc.GetURL(), doc.GetMediaKey(), doc.GetFileSHA256(), doc.GetFileEncSHA256(), doc.GetFileLength()
 	}
 
+	// Check for sticker message
+	if stk := msg.GetStickerMessage(); stk != nil {
+		return "sticker", "sticker_" + time.Now().Format("20060102_150405") + ".webp",
+			stk.GetURL(), stk.GetMediaKey(), stk.GetFileSHA256(), stk.GetFileEncSHA256(), stk.GetFileLength()
+	}
+
 	return "", "", "", nil, nil, nil, 0
+}
+
+// extractReaction returns a stored text form and media_type "reaction" for a
+// ReactionMessage. An empty emoji means the reaction was removed.
+func extractReaction(msg *waProto.Message) (content string, mediaType string) {
+	if msg == nil {
+		return "", ""
+	}
+	r := msg.GetReactionMessage()
+	if r == nil {
+		return "", ""
+	}
+	target := r.GetKey().GetID()
+	if r.GetText() == "" {
+		return fmt.Sprintf("[reaction removed from %s]", target), "reaction"
+	}
+	return fmt.Sprintf("[reaction %s to %s]", r.GetText(), target), "reaction"
+}
+
+// messageFieldNames lists which top-level fields are set on a message proto,
+// so a skipped message's type shows up in the log.
+func messageFieldNames(msg *waProto.Message) string {
+	if msg == nil {
+		return "nil"
+	}
+	var names []string
+	msg.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, _ protoreflect.Value) bool {
+		names = append(names, string(fd.Name()))
+		return true
+	})
+	if len(names) == 0 {
+		return "empty"
+	}
+	return strings.Join(names, ",")
 }
 
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
-	// Save message to database
-	chatJID := msg.Info.Chat.String()
+	// Save message to database. Always store under the phone JID so lock
+	// status (written on the PN) applies to the live thread, not a LID twin.
+	chat := resolveToPN(client, msg.Info.Chat)
+	chatJID := chat.String()
 	sender := msg.Info.Sender.User
 
 	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
-	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
+	name := GetChatName(client, messageStore, chat, chatJID, nil, sender, logger)
 
 	// Update chat in database with the message timestamp (keeps last message time updated)
 	err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
@@ -445,12 +564,20 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	// Extract text content
 	content := extractTextContent(msg.Message)
+	notifyLiveCaption(msg.Info.ID, content)
 
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
 
-	// Skip if there's no content and no media
+	// Reactions have no text or media of their own
 	if content == "" && mediaType == "" {
+		content, mediaType = extractReaction(msg.Message)
+	}
+
+	// Skip if there's no content and no media, but log it so drops are visible
+	if content == "" && mediaType == "" {
+		fmt.Printf("[%s] SKIP live msg id=%s chat=%s from_me=%v type=%s\n",
+			msg.Info.Timestamp.Format("2006-01-02 15:04:05"), msg.Info.ID, chatJID, msg.Info.IsFromMe, messageFieldNames(msg.Message))
 		return
 	}
 
@@ -582,7 +709,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	chatDir := fmt.Sprintf("%s/%s", storeDir, strings.ReplaceAll(chatJID, ":", "_"))
 	localPath := ""
 
 	// Get media info from the database
@@ -646,6 +773,8 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		waMediaType = whatsmeow.MediaAudio
 	case "document":
 		waMediaType = whatsmeow.MediaDocument
+	case "sticker":
+		waMediaType = whatsmeow.MediaImage
 	default:
 		return false, "", "", "", fmt.Errorf("unsupported media type: %s", mediaType)
 	}
@@ -693,6 +822,49 @@ func extractDirectPathFromURL(url string) string {
 
 	// Create proper direct path format
 	return "/" + pathPart
+}
+
+// liveCaptionWaits lets /api/refetch-caption observe captions from a live proto
+// (placeholder resend or on-demand history), not from a store recopy.
+var liveCaptionWaits sync.Map // map[string]chan string
+
+func notifyLiveCaption(id, caption string) {
+	if id == "" {
+		return
+	}
+	if ch, ok := liveCaptionWaits.Load(id); ok {
+		select {
+		case ch.(chan string) <- caption:
+		default:
+		}
+	}
+}
+
+func parseProbablySenderJID(raw, chatJID string) types.JID {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		jid, err := types.ParseJID(chatJID)
+		if err == nil {
+			return jid
+		}
+		return types.EmptyJID
+	}
+	if strings.Contains(raw, "@") {
+		jid, err := types.ParseJID(raw)
+		if err == nil {
+			return jid
+		}
+	}
+	// Stored senders are often a LID user part with no server.
+	if len(raw) >= 13 {
+		if jid, err := types.ParseJID(raw + "@lid"); err == nil {
+			return jid
+		}
+	}
+	if jid, err := types.ParseJID(raw + "@s.whatsapp.net"); err == nil {
+		return jid
+	}
+	return types.EmptyJID
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
@@ -811,6 +983,166 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Ask the linked primary phone for the original message proto (caption),
+	// then return ImageMessage/VideoMessage/DocumentMessage.GetCaption().
+	// This sends a peer-data request to Binny's own device only — it does not
+	// send a chat message to the contact.
+	http.HandleFunc("/api/refetch-caption", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Messages []struct {
+				ChatJID   string `json:"chat_jid"`
+				MessageID string `json:"message_id"`
+				Sender    string `json:"sender"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		type itemResult struct {
+			ChatJID   string `json:"chat_jid"`
+			MessageID string `json:"message_id"`
+			Caption   string `json:"caption"`
+			Source    string `json:"source"`
+			Error     string `json:"error,omitempty"`
+		}
+		results := make([]itemResult, len(req.Messages))
+		waiters := make([]chan string, len(req.Messages))
+		chatsToFallback := map[string]types.JID{}
+
+		for i, item := range req.Messages {
+			results[i] = itemResult{ChatJID: item.ChatJID, MessageID: item.MessageID, Source: "not_fetched"}
+			if item.ChatJID == "" || item.MessageID == "" {
+				results[i].Error = "chat_jid and message_id are required"
+				continue
+			}
+			if !client.IsConnected() || !client.IsLoggedIn() {
+				results[i].Error = "client not connected"
+				continue
+			}
+			chatJID, err := types.ParseJID(item.ChatJID)
+			if err != nil {
+				results[i].Error = "invalid chat_jid"
+				continue
+			}
+			senderJID := parseProbablySenderJID(item.Sender, item.ChatJID)
+			ch := make(chan string, 1)
+			waiters[i] = ch
+			liveCaptionWaits.Store(item.MessageID, ch)
+			peerMsg := client.BuildUnavailableMessageRequest(chatJID, senderJID, item.MessageID)
+			if _, err := client.SendPeerMessage(context.Background(), peerMsg); err != nil {
+				results[i].Error = fmt.Sprintf("placeholder resend request failed: %v", err)
+				liveCaptionWaits.Delete(item.MessageID)
+				waiters[i] = nil
+				continue
+			}
+			chatsToFallback[item.ChatJID] = chatJID
+			fmt.Printf("Requested live proto resend for %s in %s\n", item.MessageID, item.ChatJID)
+		}
+
+		deadline := time.Now().Add(18 * time.Second)
+		for i, ch := range waiters {
+			if ch == nil || req.Messages[i].MessageID == "" {
+				continue
+			}
+			wait := time.Until(deadline)
+			if wait < 0 {
+				wait = 0
+			}
+			select {
+			case cap := <-ch:
+				results[i].Caption = cap
+				results[i].Source = "live_proto"
+				results[i].Error = ""
+				liveCaptionWaits.Delete(req.Messages[i].MessageID)
+				waiters[i] = nil
+			case <-time.After(wait):
+			}
+		}
+
+		// Fallback: ask the phone for recent history in chats still missing a proto.
+		// Use a synthetic "now" cursor so the response can include the target
+		// (history-on-demand returns messages immediately before the cursor).
+		needFallback := false
+		for _, ch := range waiters {
+			if ch != nil {
+				needFallback = true
+				break
+			}
+		}
+		if needFallback && client.IsConnected() && client.IsLoggedIn() {
+			for chatStr, chatJID := range chatsToFallback {
+				stillNeed := false
+				for i, item := range req.Messages {
+					if item.ChatJID == chatStr && waiters[i] != nil {
+						stillNeed = true
+						break
+					}
+				}
+				if !stillNeed {
+					continue
+				}
+				msgInfo := &types.MessageInfo{
+					MessageSource: types.MessageSource{Chat: chatJID, IsFromMe: true},
+					ID:            client.GenerateMessageID(),
+					Timestamp:     time.Now().Add(2 * time.Second),
+				}
+				histMsg := client.BuildHistorySyncRequest(msgInfo, 50)
+				if _, err := client.SendPeerMessage(context.Background(), histMsg); err != nil {
+					fmt.Printf("Fallback history request failed for %s: %v\n", chatStr, err)
+				} else {
+					fmt.Printf("Requested on-demand history for %s to recover captions\n", chatStr)
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+			deadline = time.Now().Add(20 * time.Second)
+			for i, ch := range waiters {
+				if ch == nil || req.Messages[i].MessageID == "" {
+					continue
+				}
+				wait := time.Until(deadline)
+				if wait < 0 {
+					wait = 0
+				}
+				select {
+				case cap := <-ch:
+					results[i].Caption = cap
+					results[i].Source = "live_proto"
+					results[i].Error = ""
+				case <-time.After(wait):
+					if results[i].Error == "" {
+						results[i].Error = "could not read the live proto"
+					}
+					results[i].Source = "not_fetched"
+				}
+				liveCaptionWaits.Delete(req.Messages[i].MessageID)
+			}
+		} else {
+			for i, ch := range waiters {
+				if ch == nil {
+					continue
+				}
+				if results[i].Source != "live_proto" {
+					results[i].Source = "not_fetched"
+					if results[i].Error == "" {
+						results[i].Error = "could not read the live proto"
+					}
+				}
+				liveCaptionWaits.Delete(req.Messages[i].MessageID)
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"ok":      true,
+			"results": results,
+		})
+	})
+
 	// Start the server
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
@@ -823,7 +1155,19 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	}()
 }
 
+var storeDir = "store"
+
 func main() {
+	if v := os.Getenv("WHATSAPP_STORE_DIR"); v != "" {
+		storeDir = v
+	}
+	port := 8080
+	if v := os.Getenv("WHATSAPP_PORT"); v != "" {
+		if p, err := fmt.Sscanf(v, "%d", &port); p != 1 || err != nil {
+			port = 8080
+		}
+	}
+
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
@@ -832,12 +1176,12 @@ func main() {
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll(storeDir, 0755); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
 		return
 	}
 
-	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", fmt.Sprintf("file:%s/whatsapp.db?_foreign_keys=on", storeDir), dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
@@ -889,18 +1233,19 @@ func main() {
 				action := v.GetLockChatAction()
 				if action != nil {
 					locked := action.GetLocked()
-					// Resolve @lid JID to @s.whatsapp.net JID
 					resolvedJID := chatJID
 					parsedJID, err := types.ParseJID(chatJID)
-					if err == nil && parsedJID.Server == "lid" {
-						pn, err := client.Store.LIDs.GetPNForLID(context.Background(), parsedJID)
-						if err == nil && !pn.IsEmpty() {
-							resolvedJID = pn.String()
-						}
+					if err == nil {
+						resolvedJID = resolveToPN(client, parsedJID).String()
 					}
 					logger.Infof("Chat %s (resolved: %s) lock status changed to: %v", chatJID, resolvedJID, locked)
 					if err := messageStore.SetChatLocked(resolvedJID, locked); err != nil {
 						logger.Warnf("Failed to update lock status for %s: %v", resolvedJID, err)
+					}
+					if resolvedJID != chatJID {
+						if err := messageStore.SetChatLocked(chatJID, locked); err != nil {
+							logger.Warnf("Failed to update lock status for %s: %v", chatJID, err)
+						}
 					}
 				}
 			}
@@ -947,6 +1292,7 @@ func main() {
 			if evt.Event == "code" {
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+				_ = os.WriteFile(filepath.Join(storeDir, "last-qr.txt"), []byte(evt.Code), 0644)
 			} else if evt.Event == "success" {
 				connected <- true
 				break
@@ -982,7 +1328,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, port)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1178,14 +1524,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
-				// Extract text content
+				// Extract text content (includes image/video/document captions)
 				var content string
 				if msg.Message.Message != nil {
-					if conv := msg.Message.Message.GetConversation(); conv != "" {
-						content = conv
-					} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
-						content = ext.GetText()
-					}
+					content = extractTextContent(msg.Message.Message)
 				}
 
 				// Extract media info
@@ -1200,8 +1542,15 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				// Log the message content for debugging
 				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
 
-				// Skip messages with no content and no media
+				// Reactions have no text or media of their own
+				if content == "" && mediaType == "" && msg.Message.Message != nil {
+					content, mediaType = extractReaction(msg.Message.Message)
+				}
+
+				// Skip messages with no content and no media, but log it
 				if content == "" && mediaType == "" {
+					fmt.Printf("SKIP history msg id=%s chat=%s from_me=%v type=%s\n",
+						msg.Message.GetKey().GetID(), chatJID, msg.Message.GetKey().GetFromMe(), messageFieldNames(msg.Message.Message))
 					continue
 				}
 
@@ -1236,6 +1585,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
 					msgID = *msg.Message.Key.ID
 				}
+				notifyLiveCaption(msgID, content)
 
 				// Get message timestamp
 				timestamp := time.Time{}
@@ -1322,7 +1672,15 @@ func migrateLidJIDs(client *whatsmeow.Client, messageStore *MessageStore, logger
 		logger.Infof("Migrating @lid JID %s -> %s", lidJID, pnJID)
 
 		// Ensure the target chat exists
-		messageStore.db.Exec(`INSERT OR IGNORE INTO chats (jid, name, last_message_time) SELECT ?, name, last_message_time FROM chats WHERE jid = ?`, pnJID, lidJID)
+		messageStore.db.Exec(`INSERT OR IGNORE INTO chats (jid, name, last_message_time, locked) SELECT ?, name, last_message_time, locked FROM chats WHERE jid = ?`, pnJID, lidJID)
+
+		// If either side is locked, the merged phone chat stays locked
+		messageStore.db.Exec(`
+			UPDATE chats SET locked = 1
+			WHERE jid = ? AND EXISTS (
+				SELECT 1 FROM chats WHERE jid IN (?, ?) AND locked = 1
+			)
+		`, pnJID, lidJID, pnJID)
 
 		// Migrate messages that don't already exist under the target JID
 		messageStore.db.Exec(`
@@ -1330,6 +1688,23 @@ func migrateLidJIDs(client *whatsmeow.Client, messageStore *MessageStore, logger
 			SELECT id, ?, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length
 			FROM messages WHERE chat_jid = ?
 		`, pnJID, lidJID)
+
+		// If the phone-JID row already exists with blank content, copy caption text from the @lid row
+		messageStore.db.Exec(`
+			UPDATE messages
+			SET content = (
+				SELECT src.content FROM messages src
+				WHERE src.id = messages.id AND src.chat_jid = ?
+				  AND src.content IS NOT NULL AND src.content != ''
+			)
+			WHERE chat_jid = ?
+			  AND (content IS NULL OR content = '')
+			  AND EXISTS (
+				SELECT 1 FROM messages src
+				WHERE src.id = messages.id AND src.chat_jid = ?
+				  AND src.content IS NOT NULL AND src.content != ''
+			  )
+		`, lidJID, pnJID, lidJID)
 
 		// Update last_message_time on target chat if @lid had a newer timestamp
 		messageStore.db.Exec(`
