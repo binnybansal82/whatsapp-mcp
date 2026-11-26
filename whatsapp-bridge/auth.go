@@ -13,6 +13,11 @@ import (
 // (legacy behaviour). The value is never logged.
 var bridgeToken = os.Getenv("BRIDGE_TOKEN")
 
+// bridgeTokenWarnOnly (BRIDGE_TOKEN_MODE=warn) lets unauthenticated calls
+// through but logs them, so callers can be moved over before enforcing.
+// Any other value (or unset) enforces.
+var bridgeTokenWarnOnly = os.Getenv("BRIDGE_TOKEN_MODE") == "warn"
+
 // bridgeTokenHeaders are accepted in order. X-Inbox-Live-Token is kept for
 // the Inbox Live alert script, which already sends it.
 var bridgeTokenHeaders = []string{"X-Bridge-Token", "X-Inbox-Live-Token"}
@@ -29,6 +34,10 @@ func requireBridgeToken(w http.ResponseWriter, r *http.Request) bool {
 		if got != "" && subtle.ConstantTimeCompare([]byte(got), []byte(bridgeToken)) == 1 {
 			return true
 		}
+	}
+	if bridgeTokenWarnOnly {
+		fmt.Printf("auth: WOULD reject %s %s (missing or wrong token; warn mode)\n", r.Method, r.URL.Path)
+		return true
 	}
 	fmt.Printf("auth: rejected %s %s (missing or wrong token)\n", r.Method, r.URL.Path)
 	w.Header().Set("Content-Type", "application/json")

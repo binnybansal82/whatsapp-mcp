@@ -7,7 +7,8 @@ import (
 )
 
 func TestRequireBridgeToken(t *testing.T) {
-	defer func(old string) { bridgeToken = old }(bridgeToken)
+	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
+	bridgeTokenWarnOnly = false
 
 	call := func(h, v string) int {
 		rec := httptest.NewRecorder()
@@ -41,6 +42,11 @@ func TestRequireBridgeToken(t *testing.T) {
 		if got := call(c.h, c.v); got != c.want {
 			t.Errorf("%s=%q: got %d want %d", c.h, c.v, got, c.want)
 		}
+	}
+
+	bridgeTokenWarnOnly = true
+	if got := call("", ""); got != 200 {
+		t.Fatalf("warn mode should allow, got %d", got)
 	}
 }
 
