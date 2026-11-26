@@ -383,8 +383,8 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
 
-		fmt.Println("Media uploaded", resp)
-		fmt.Printf("Media mimetype=%s file=%s\n", mimeType, mediaPath[strings.LastIndex(mediaPath, "/")+1:])
+		fmt.Println("Media uploaded")
+		fmt.Printf("Media mimetype=%s\n", mimeType)
 
 		// Create the appropriate message type based on media type
 		switch mediaType {
@@ -610,9 +610,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 		// Log based on message type
 		if mediaType != "" {
-			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
+			fmt.Printf("[%s] %s %s: [%s] text_len=%d\n", timestamp, direction, maskJID(sender), mediaType, len(content))
 		} else if content != "" {
-			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+			fmt.Printf("[%s] %s %s: text_len=%d\n", timestamp, direction, maskJID(sender), len(content))
 		}
 	}
 }
@@ -876,6 +876,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if !requireBridgeToken(w, r) {
+			return
+		}
 
 		// Parse the request body
 		var req SendMessageRequest
@@ -895,11 +898,11 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		fmt.Printf("Send request to=%s text_len=%d media=%v\n", maskJID(req.Recipient), len(req.Message), req.MediaPath != "")
 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
-		fmt.Println("Message sent", success, message)
+		fmt.Printf("Send result to=%s success=%v\n", maskJID(req.Recipient), success)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
 
@@ -920,6 +923,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !requireBridgeToken(w, r) {
 			return
 		}
 
@@ -990,6 +996,9 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	http.HandleFunc("/api/refetch-caption", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !requireBridgeToken(w, r) {
 			return
 		}
 		var req struct {
@@ -1540,7 +1549,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				// Log the message content for debugging
-				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
+				logger.Debugf("History message text_len=%d media_type=%v", len(content), mediaType)
 
 				// Reactions have no text or media of their own
 				if content == "" && mediaType == "" && msg.Message.Message != nil {
@@ -1616,11 +1625,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					syncedCount++
 					// Log successful message storage
 					if mediaType != "" {
-						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, content)
+						logger.Infof("Stored message: [%s] %s -> %s: [%s] text_len=%d",
+							timestamp.Format("2006-01-02 15:04:05"), maskJID(sender), maskJID(chatJID), mediaType, len(content))
 					} else {
-						logger.Infof("Stored message: [%s] %s -> %s: %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, content)
+						logger.Infof("Stored message: [%s] %s -> %s: text_len=%d",
+							timestamp.Format("2006-01-02 15:04:05"), maskJID(sender), maskJID(chatJID), len(content))
 					}
 				}
 			}
