@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -165,6 +166,17 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 					AND excluded.content != ''
 				THEN excluded.content
 				ELSE messages.content
+			END,
+			sender = CASE
+				WHEN (messages.sender IS NULL OR messages.sender = ''
+					OR (messages.chat_jid LIKE '%@g.us'
+						AND messages.sender = substr(messages.chat_jid, 1, instr(messages.chat_jid, '@') - 1)))
+					AND excluded.sender IS NOT NULL
+					AND excluded.sender != ''
+					AND NOT (messages.chat_jid LIKE '%@g.us'
+						AND excluded.sender = substr(messages.chat_jid, 1, instr(messages.chat_jid, '@') - 1))
+				THEN excluded.sender
+				ELSE messages.sender
 			END`,
 		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 	)
@@ -474,6 +486,13 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 		return "", "", "", nil, nil, nil, 0
 	}
 
+	// Unwrap documents sent with captions so media metadata isn't dropped
+	if dwc := msg.GetDocumentWithCaptionMessage(); dwc != nil {
+		if inner := dwc.GetMessage(); inner != nil && inner != msg {
+			return extractMediaInfo(inner)
+		}
+	}
+
 	// Check for image message
 	if img := msg.GetImageMessage(); img != nil {
 		return "image", "image_" + time.Now().Format("20060102_150405") + ".jpg",
@@ -737,8 +756,13 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
+	// Sanitize filename so path separators cannot escape chatDir
+	safeFilename := filepath.Base(filename)
+	if safeFilename == "" || safeFilename == "." || safeFilename == ".." || safeFilename == string(filepath.Separator) {
+		safeFilename = fmt.Sprintf("media_%s", messageID)
+	}
 	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	localPath = filepath.Join(chatDir, safeFilename)
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -804,24 +828,33 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	return true, mediaType, filename, absPath, nil
 }
 
-// Extract direct path from a WhatsApp media URL
-func extractDirectPathFromURL(url string) string {
-	// The direct path is typically in the URL, we need to extract it
+// Extract direct path from a WhatsApp media URL, keeping the signed query
+// string byte-for-byte so WhatsApp's CDN does not reject history-synced media
+// with HTTP 403.
+func extractDirectPathFromURL(rawURL string) string {
 	// Example URL: https://mmg.whatsapp.net/v/t62.7118-24/13812002_698058036224062_3424455886509161511_n.enc?ccb=11-4&oh=...
-
-	// Find the path part after the domain
-	parts := strings.SplitN(url, ".net/", 2)
-	if len(parts) < 2 {
-		return url // Return original URL if parsing fails
+	parsed, err := neturl.Parse(rawURL)
+	if err != nil {
+		parts := strings.SplitN(rawURL, ".net/", 2)
+		if len(parts) < 2 {
+			return rawURL
+		}
+		return "/" + parts[1]
 	}
-
-	pathPart := parts[1]
-
-	// Remove query parameters
-	pathPart = strings.SplitN(pathPart, "?", 2)[0]
-
-	// Create proper direct path format
-	return "/" + pathPart
+	if parsed.Scheme == "" || parsed.Host == "" {
+		return rawURL
+	}
+	pathPart := parsed.EscapedPath()
+	if pathPart == "" {
+		return rawURL
+	}
+	if !strings.HasPrefix(pathPart, "/") {
+		pathPart = "/" + pathPart
+	}
+	if parsed.RawQuery != "" {
+		return pathPart + "?" + parsed.RawQuery
+	}
+	return pathPart
 }
 
 // liveCaptionWaits lets /api/refetch-caption observe captions from a live proto
@@ -1473,6 +1506,38 @@ func syncContactNames(client *whatsmeow.Client, messageStore *MessageStore, logg
 }
 
 // Handle history sync events
+// resolveHistorySender picks the stored sender value for a history-synced message.
+// On history-synced group messages, Key.Participant is often empty and the sender
+// sits on WebMessageInfo.Participant (field 5).
+func resolveHistorySender(isFromMe bool, keyParticipant, infoParticipant, chatUser, selfUser string, lookupPN func(types.JID) (types.JID, bool)) string {
+	if isFromMe {
+		if selfUser != "" {
+			return selfUser
+		}
+		return chatUser
+	}
+	rawParticipant := keyParticipant
+	if rawParticipant == "" {
+		rawParticipant = infoParticipant
+	}
+	if rawParticipant == "" {
+		return chatUser
+	}
+	senderJID, err := types.ParseJID(rawParticipant)
+	if err != nil {
+		return rawParticipant
+	}
+	if senderJID.Server == "lid" && lookupPN != nil {
+		if pn, ok := lookupPN(senderJID); ok && !pn.IsEmpty() && pn.User != "" {
+			return pn.User
+		}
+	}
+	if senderJID.User != "" {
+		return senderJID.User
+	}
+	return rawParticipant
+}
+
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
 	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
 
@@ -1564,30 +1629,29 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				// Determine sender
-				var sender string
-				isFromMe := false
-				if msg.Message.Key != nil {
-					if msg.Message.Key.FromMe != nil {
-						isFromMe = *msg.Message.Key.FromMe
-					}
-					if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
-						sender = *msg.Message.Key.Participant
-						// Resolve @lid sender to phone number
-						senderJID, err := types.ParseJID(sender)
-						if err == nil && senderJID.Server == "lid" {
-							pn, err := client.Store.LIDs.GetPNForLID(context.Background(), senderJID)
-							if err == nil && !pn.IsEmpty() {
-								sender = pn.User
-							}
-						}
-					} else if isFromMe {
-						sender = client.Store.ID.User
-					} else {
-						sender = jid.User
-					}
-				} else {
-					sender = jid.User
+				isFromMe := msg.Message.GetKey().GetFromMe()
+				selfUser := ""
+				if client != nil && client.Store != nil && client.Store.ID != nil {
+					selfUser = client.Store.ID.User
 				}
+				var lookupPN func(types.JID) (types.JID, bool)
+				if client != nil && client.Store != nil && client.Store.LIDs != nil {
+					lookupPN = func(lid types.JID) (types.JID, bool) {
+						pn, err := client.Store.LIDs.GetPNForLID(context.Background(), lid)
+						if err == nil && !pn.IsEmpty() {
+							return pn, true
+						}
+						return types.EmptyJID, false
+					}
+				}
+				sender := resolveHistorySender(
+					isFromMe,
+					msg.Message.GetKey().GetParticipant(),
+					msg.Message.GetParticipant(),
+					jid.User,
+					selfUser,
+					lookupPN,
+				)
 
 				// Store message
 				msgID := ""
