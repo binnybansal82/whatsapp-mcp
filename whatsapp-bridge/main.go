@@ -200,7 +200,20 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 					AND excluded.content IS NOT NULL
 					AND excluded.content != ''
 				THEN excluded.content
+				WHEN (messages.media_type IS NULL OR messages.media_type = '')
+					AND excluded.media_type = 'vcard'
+					AND length(excluded.content) > 10
+					AND substr(excluded.content, 1, 10) = '[Contact] '
+				THEN excluded.content
 				ELSE messages.content
+			END,
+			media_type = CASE
+				WHEN (messages.media_type IS NULL OR messages.media_type = '')
+					AND excluded.media_type = 'vcard'
+					AND length(excluded.content) > 10
+					AND substr(excluded.content, 1, 10) = '[Contact] '
+				THEN excluded.media_type
+				ELSE messages.media_type
 			END,
 			sender = CASE
 				WHEN (messages.sender IS NULL OR messages.sender = ''
@@ -1577,6 +1590,13 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			"results": results,
 		})
 	})
+
+	// Backfill previously dropped or name-only WhatsApp contact cards.
+	http.HandleFunc("/api/backfill-vcard", newBackfillVCardHandler(
+		whatsmeowBackfillClient{client: client},
+		messageStore,
+		defaultBackfillVCardConfig(),
+	))
 
 	// Start the server
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)

@@ -1,13 +1,21 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3"
+	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
@@ -622,5 +630,545 @@ func TestHandleMessageAndHistorySyncStoreContacts(t *testing.T) {
 		if content != want.content || mediaType != want.mediaType {
 			t.Fatalf("%s: got (%q, %q), want (%q, %q)", id, content, mediaType, want.content, want.mediaType)
 		}
+	}
+}
+
+func TestStoreMessageVCardUpgradeAndProtection(t *testing.T) {
+	chatJID := "15550100201@s.whatsapp.net"
+	store := newTestMessageStore(t, chatJID, "Synthetic Chat")
+	ts := time.Unix(1700001000, 0).UTC()
+
+	// 1. Name-only row (empty media_type) upgrades to full vcard.
+	if err := store.StoreMessage("VC_UPGRADE_1", chatJID, "15550100201", "Alice Example", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed name-only row: %v", err)
+	}
+	fullVCard := "[Contact] Alice Example | Tel: +1 555-010-0202"
+	if err := store.StoreMessage("VC_UPGRADE_1", chatJID, "15550100201", fullVCard, ts, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("upgrade name-only row: %v", err)
+	}
+	var content, mediaType string
+	if err := store.db.QueryRow("SELECT content, media_type FROM messages WHERE id = 'VC_UPGRADE_1' AND chat_jid = ?", chatJID).Scan(&content, &mediaType); err != nil {
+		t.Fatalf("query upgraded row: %v", err)
+	}
+	if content != fullVCard || mediaType != "vcard" {
+		t.Fatalf("upgraded row: got (%q, %q), want (%q, %q)", content, mediaType, fullVCard, "vcard")
+	}
+
+	// 2. Name-only row with SQL NULL media_type also upgrades to full vcard.
+	if _, err := store.db.Exec(
+		`INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type) VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+		"VC_UPGRADE_NULL", chatJID, "15550100201", "Bob Sample", ts, false,
+	); err != nil {
+		t.Fatalf("seed null media_type row: %v", err)
+	}
+	fullVCardNull := "[Contact] Bob Sample | Tel: +1 555-010-0203"
+	if err := store.StoreMessage("VC_UPGRADE_NULL", chatJID, "15550100201", fullVCardNull, ts, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("upgrade null media_type row: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT content, media_type FROM messages WHERE id = 'VC_UPGRADE_NULL' AND chat_jid = ?", chatJID).Scan(&content, &mediaType); err != nil {
+		t.Fatalf("query upgraded null row: %v", err)
+	}
+	if content != fullVCardNull || mediaType != "vcard" {
+		t.Fatalf("upgraded null row: got (%q, %q), want (%q, %q)", content, mediaType, fullVCardNull, "vcard")
+	}
+
+	// 3. Normal text message is NOT overwritten by another text message.
+	if err := store.StoreMessage("TXT_1", chatJID, "15550100201", "original text", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed text row: %v", err)
+	}
+	if err := store.StoreMessage("TXT_1", chatJID, "15550100201", "replacement text", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("re-insert text row: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT content, media_type FROM messages WHERE id = 'TXT_1' AND chat_jid = ?", chatJID).Scan(&content, &mediaType); err != nil {
+		t.Fatalf("query text row: %v", err)
+	}
+	if content != "original text" || mediaType != "" {
+		t.Fatalf("text row overwritten: got (%q, %q)", content, mediaType)
+	}
+
+	// 4. Existing vcard row is NOT overwritten by another vcard.
+	if err := store.StoreMessage("VC_UPGRADE_1", chatJID, "15550100201", "[Contact] Alice Example | Tel: +1 555-010-9999", ts, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("re-insert vcard row: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT content, media_type FROM messages WHERE id = 'VC_UPGRADE_1' AND chat_jid = ?", chatJID).Scan(&content, &mediaType); err != nil {
+		t.Fatalf("query existing vcard row: %v", err)
+	}
+	if content != fullVCard || mediaType != "vcard" {
+		t.Fatalf("existing vcard overwritten: got (%q, %q), want (%q, %q)", content, mediaType, fullVCard, "vcard")
+	}
+
+	// 5. Existing media row (e.g. image) is NOT overwritten by a vcard.
+	if err := store.StoreMessage("IMG_1", chatJID, "15550100201", "photo caption", ts, false, "image", "pic.jpg", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed image row: %v", err)
+	}
+	if err := store.StoreMessage("IMG_1", chatJID, "15550100201", "[Contact] Should Not Overwrite | Tel: +1 555-010-0204", ts, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("re-insert image row: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT content, media_type FROM messages WHERE id = 'IMG_1' AND chat_jid = ?", chatJID).Scan(&content, &mediaType); err != nil {
+		t.Fatalf("query image row: %v", err)
+	}
+	if content != "photo caption" || mediaType != "image" {
+		t.Fatalf("image row overwritten: got (%q, %q)", content, mediaType)
+	}
+
+	// 6. Malformed/empty "[Contact]" vcard does NOT overwrite a name-only row.
+	if err := store.StoreMessage("VC_EMPTY_1", chatJID, "15550100201", "Carol Test", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed carol row: %v", err)
+	}
+	if err := store.StoreMessage("VC_EMPTY_1", chatJID, "15550100201", "[Contact]", ts, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("re-insert empty contact row: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT content, media_type FROM messages WHERE id = 'VC_EMPTY_1' AND chat_jid = ?", chatJID).Scan(&content, &mediaType); err != nil {
+		t.Fatalf("query carol row: %v", err)
+	}
+	if content != "Carol Test" || mediaType != "" {
+		t.Fatalf("name-only row downgraded by empty [Contact]: got (%q, %q)", content, mediaType)
+	}
+}
+
+type fakeUnavailableCall struct {
+	chat   types.JID
+	sender types.JID
+	id     string
+}
+
+type fakeHistoryCall struct {
+	info  types.MessageInfo
+	count int
+}
+
+type fakeBackfillClient struct {
+	mu               sync.Mutex
+	connected        bool
+	loggedIn         bool
+	lidMap           map[string]types.JID
+	unavailableCalls []fakeUnavailableCall
+	historyCalls     []fakeHistoryCall
+	onUnavailable    func(chat, sender types.JID, id string) error
+	onHistory        func(info *types.MessageInfo, count int) error
+}
+
+func (f *fakeBackfillClient) IsConnected() bool { return f.connected }
+func (f *fakeBackfillClient) IsLoggedIn() bool  { return f.loggedIn }
+
+func (f *fakeBackfillClient) ResolveChatJID(jid types.JID) types.JID {
+	if jid.Server == "lid" && f.lidMap != nil {
+		if pn, ok := f.lidMap[jid.String()]; ok {
+			return pn
+		}
+	}
+	return jid
+}
+
+func (f *fakeBackfillClient) GenerateMessageID() types.MessageID {
+	return "SYNTHETIC_NOW_CURSOR_ID"
+}
+
+func (f *fakeBackfillClient) BuildUnavailableMessageRequest(chat, sender types.JID, id string) *waProto.Message {
+	f.mu.Lock()
+	f.unavailableCalls = append(f.unavailableCalls, fakeUnavailableCall{chat: chat, sender: sender, id: id})
+	f.mu.Unlock()
+	return &waProto.Message{
+		Conversation: proto.String("unavail:" + chat.String() + "|" + sender.String() + "|" + id),
+	}
+}
+
+func (f *fakeBackfillClient) BuildHistorySyncRequest(lastKnownMessageInfo *types.MessageInfo, count int) *waProto.Message {
+	f.mu.Lock()
+	f.historyCalls = append(f.historyCalls, fakeHistoryCall{info: *lastKnownMessageInfo, count: count})
+	f.mu.Unlock()
+	return &waProto.Message{
+		Conversation: proto.String("history:" + lastKnownMessageInfo.Chat.String() + "|" + lastKnownMessageInfo.ID),
+	}
+}
+
+func (f *fakeBackfillClient) SendPeerMessage(_ context.Context, msg *waProto.Message) (whatsmeow.SendResponse, error) {
+	tag := msg.GetConversation()
+	if strings.HasPrefix(tag, "unavail:") && f.onUnavailable != nil {
+		f.mu.Lock()
+		last := f.unavailableCalls[len(f.unavailableCalls)-1]
+		f.mu.Unlock()
+		if err := f.onUnavailable(last.chat, last.sender, last.id); err != nil {
+			return whatsmeow.SendResponse{}, err
+		}
+	}
+	if strings.HasPrefix(tag, "history:") && f.onHistory != nil {
+		f.mu.Lock()
+		last := f.historyCalls[len(f.historyCalls)-1]
+		f.mu.Unlock()
+		infoCopy := last.info
+		if err := f.onHistory(&infoCopy, last.count); err != nil {
+			return whatsmeow.SendResponse{}, err
+		}
+	}
+	return whatsmeow.SendResponse{}, nil
+}
+
+func fastBackfillConfig(fixedNow time.Time) backfillVCardConfig {
+	return backfillVCardConfig{
+		unavailableWait: 30 * time.Millisecond,
+		historySyncWait: 30 * time.Millisecond,
+		pollInterval:    5 * time.Millisecond,
+		requestSpacing:  0,
+		now:             func() time.Time { return fixedNow },
+	}
+}
+
+func postBackfill(handler http.HandlerFunc, body string, headers map[string]string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/backfill-vcard", strings.NewReader(body))
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	handler(rec, req)
+	return rec
+}
+
+func TestBackfillVCardAuthAndValidation(t *testing.T) {
+	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
+	bridgeToken = "synthetic-bridge-token"
+	bridgeTokenWarnOnly = false
+
+	chatJID := "15550100301@s.whatsapp.net"
+	store := newTestMessageStore(t, chatJID, "Synthetic Auth Chat")
+	fake := &fakeBackfillClient{connected: true, loggedIn: true}
+	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
+
+	// 1. GET -> 405
+	getRec := httptest.NewRecorder()
+	handler(getRec, httptest.NewRequest(http.MethodGet, "/api/backfill-vcard", nil))
+	if getRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET status = %d, want 405", getRec.Code)
+	}
+
+	// 2. Missing / wrong token -> 401
+	rec := postBackfill(handler, `{"targets":[{"chat_jid":"15550100301@s.whatsapp.net"}]}`, nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", rec.Code)
+	}
+	rec = postBackfill(handler, `{"targets":[{"chat_jid":"15550100301@s.whatsapp.net"}]}`, map[string]string{"X-Bridge-Token": "wrong"})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token status = %d, want 401", rec.Code)
+	}
+
+	// 3. Empty targets / malformed JSON / too many targets -> 400
+	authHeaders := map[string]string{"X-Bridge-Token": "synthetic-bridge-token"}
+	if r := postBackfill(handler, `not json`, authHeaders); r.Code != http.StatusBadRequest {
+		t.Fatalf("bad json status = %d, want 400", r.Code)
+	}
+	if r := postBackfill(handler, `{"targets":[]}`, authHeaders); r.Code != http.StatusBadRequest {
+		t.Fatalf("empty targets status = %d, want 400", r.Code)
+	}
+	tooMany := make([]BackfillVCardTarget, maxBackfillVCardTargets+1)
+	for i := range tooMany {
+		tooMany[i] = BackfillVCardTarget{ChatJID: chatJID}
+	}
+	buf, _ := json.Marshal(BackfillVCardRequest{Targets: tooMany})
+	if r := postBackfill(handler, string(buf), authHeaders); r.Code != http.StatusBadRequest {
+		t.Fatalf("too many targets status = %d, want 400", r.Code)
+	}
+
+	// 4. Per-target validation errors (invalid chat_jid, negative count, anchor_timestamp without anchor_message_id, missing anchor_timestamp)
+	rec = postBackfill(handler, `{
+		"targets": [
+			{"chat_jid": "not-a-jid"},
+			{"chat_jid": "15550100301@s.whatsapp.net", "count": -5},
+			{"chat_jid": "15550100301@s.whatsapp.net", "anchor_timestamp": 1700001000},
+			{"chat_jid": "15550100301@s.whatsapp.net", "anchor_message_id": "UNKNOWN_ANCHOR"}
+		]
+	}`, map[string]string{"X-Inbox-Live-Token": "synthetic-bridge-token"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("validation batch status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var resp BackfillVCardResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Results) != 4 {
+		t.Fatalf("got %d results, want 4", len(resp.Results))
+	}
+	for i, res := range resp.Results {
+		if res.Status != "invalid" || res.Stored {
+			t.Fatalf("result[%d] = %+v, want status=invalid stored=false", i, res)
+		}
+	}
+	if len(fake.unavailableCalls) != 0 || len(fake.historyCalls) != 0 {
+		t.Fatalf("invalid targets should not send peer requests: unavail=%d history=%d", len(fake.unavailableCalls), len(fake.historyCalls))
+	}
+}
+
+func TestBackfillVCardRefusesLockedChat(t *testing.T) {
+	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
+	bridgeToken = ""
+	bridgeTokenWarnOnly = false
+
+	lockedPN := "15550100310@s.whatsapp.net"
+	lockedLID := "99990000000310@lid"
+	store := newTestMessageStore(t, lockedPN, "Synthetic Locked Chat")
+	if err := store.SetChatLocked(lockedPN, true); err != nil {
+		t.Fatalf("lock chat: %v", err)
+	}
+
+	fake := &fakeBackfillClient{
+		connected: true,
+		loggedIn:  true,
+		lidMap: map[string]types.JID{
+			lockedLID: types.NewJID("15550100310", types.DefaultUserServer),
+		},
+	}
+	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
+
+	rec := postBackfill(handler, `{
+		"targets": [
+			{"chat_jid": "15550100310@s.whatsapp.net", "message_id": "LOCKED_MSG_1"},
+			{"chat_jid": "99990000000310@lid", "message_id": "LOCKED_MSG_2"}
+		]
+	}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var resp BackfillVCardResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	for i, res := range resp.Results {
+		if res.Status != "refused_locked" || res.Stored {
+			t.Fatalf("result[%d] = %+v, want status=refused_locked stored=false", i, res)
+		}
+	}
+	if len(fake.unavailableCalls) != 0 || len(fake.historyCalls) != 0 {
+		t.Fatalf("locked chats must not trigger any peer requests")
+	}
+}
+
+func TestBackfillVCardUnavailableRequestFromMeAndUpgrade(t *testing.T) {
+	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
+	bridgeToken = ""
+	bridgeTokenWarnOnly = false
+
+	chatJID := "15550100320@s.whatsapp.net"
+	groupJID := "120363000000000320@g.us"
+	store := newTestMessageStore(t, chatJID, "Synthetic DM")
+	if _, err := store.db.Exec(`INSERT INTO chats (jid, name, locked) VALUES (?, ?, 0)`, groupJID, "Synthetic Group"); err != nil {
+		t.Fatalf("seed group: %v", err)
+	}
+	ts := time.Unix(1700002000, 0).UTC()
+
+	// Seed a name-only row sent by self (is_from_me=true) and an already-stored vCard.
+	if err := store.StoreMessage("SELF_CARD_1", chatJID, "15550100001", "Dana Example", ts, true, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed self name-only: %v", err)
+	}
+	if err := store.StoreMessage("ALREADY_VCARD", chatJID, "15550100320", "[Contact] Existing | Tel: +1 555-010-0399", ts, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed existing vcard: %v", err)
+	}
+
+	fake := &fakeBackfillClient{
+		connected: true,
+		loggedIn:  true,
+		onUnavailable: func(chat, sender types.JID, id string) error {
+			switch id {
+			case "SELF_CARD_1":
+				// Simulate live resend arriving and upgrading the name-only row.
+				return store.StoreMessage(id, chat.String(), "15550100001", "[Contact] Dana Example | Tel: +1 555-010-0321", ts, true, "vcard", "", "", nil, nil, nil, 0)
+			case "GROUP_CARD_1":
+				return store.StoreMessage(id, chat.String(), "15550100322", "[Contact] Eve Sample | Tel: +1 555-010-0323", ts, false, "vcard", "", "", nil, nil, nil, 0)
+			}
+			return nil
+		},
+	}
+	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
+
+	rec := postBackfill(handler, `{
+		"targets": [
+			{"chat_jid": "15550100320@s.whatsapp.net", "message_id": "SELF_CARD_1"},
+			{"chat_jid": "120363000000000320@g.us", "message_id": "GROUP_CARD_1", "sender": "15550100322", "from_me": false},
+			{"chat_jid": "15550100320@s.whatsapp.net", "message_id": "ALREADY_VCARD"}
+		]
+	}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	var resp BackfillVCardResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Results) != 3 {
+		t.Fatalf("got %d results, want 3", len(resp.Results))
+	}
+
+	// Target 0: self card upgraded via unavailable_request, and EmptyJID passed so FromMe=true.
+	if resp.Results[0].Status != "stored" || !resp.Results[0].Stored || resp.Results[0].Method != "unavailable_request" || resp.Results[0].MediaType != "vcard" {
+		t.Fatalf("result[0] = %+v", resp.Results[0])
+	}
+	// Target 1: group card recovered via unavailable_request.
+	if resp.Results[1].Status != "stored" || !resp.Results[1].Stored || resp.Results[1].Method != "unavailable_request" {
+		t.Fatalf("result[1] = %+v", resp.Results[1])
+	}
+	// Target 2: already stored, no peer request sent.
+	if resp.Results[2].Status != "already_stored" || !resp.Results[2].Stored || resp.Results[2].Method != "existing" {
+		t.Fatalf("result[2] = %+v", resp.Results[2])
+	}
+
+	if len(fake.unavailableCalls) != 2 {
+		t.Fatalf("got %d unavailable calls, want 2", len(fake.unavailableCalls))
+	}
+	if !fake.unavailableCalls[0].sender.IsEmpty() {
+		t.Fatalf("SELF_CARD_1 sender should be EmptyJID so BuildMessageKey sets FromMe=true, got %s", fake.unavailableCalls[0].sender)
+	}
+	if fake.unavailableCalls[1].sender.String() != "15550100322@s.whatsapp.net" {
+		t.Fatalf("GROUP_CARD_1 sender = %s, want 15550100322@s.whatsapp.net", fake.unavailableCalls[1].sender)
+	}
+	if len(fake.historyCalls) != 0 {
+		t.Fatalf("expected 0 history sync calls when unavailable requests succeeded, got %d", len(fake.historyCalls))
+	}
+}
+
+func TestBackfillVCardHistorySyncFallbackAnchorAndNow(t *testing.T) {
+	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
+	bridgeToken = ""
+	bridgeTokenWarnOnly = false
+
+	chatAnchor := "15550100330@s.whatsapp.net"
+	chatDBAnchor := "15550100331@s.whatsapp.net"
+	chatNow := "15550100332@s.whatsapp.net"
+	store := newTestMessageStore(t, chatAnchor, "Synthetic Anchor Chat")
+	if _, err := store.db.Exec(`INSERT INTO chats (jid, name, locked) VALUES (?, ?, 0), (?, ?, 0)`, chatDBAnchor, "Synthetic DB Anchor", chatNow, "Synthetic Now Chat"); err != nil {
+		t.Fatalf("seed chats: %v", err)
+	}
+
+	anchorTS := time.Unix(1700003000, 0).UTC()
+	dbAnchorTS := time.Unix(1700003100, 0).UTC()
+	fixedNow := time.Unix(1700005000, 0).UTC()
+
+	// Seed a DB anchor message in chatDBAnchor and a pre-existing unrelated vcard in chatNow.
+	if err := store.StoreMessage("DB_ANCHOR_1", chatDBAnchor, "15550100331", "message just after card", dbAnchorTS, true, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed db anchor: %v", err)
+	}
+	if err := store.StoreMessage("OLD_VCARD", chatNow, "15550100332", "[Contact] Old Card | Tel: +1 555-010-0000", anchorTS, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed old vcard: %v", err)
+	}
+
+	fake := &fakeBackfillClient{
+		connected: true,
+		loggedIn:  true,
+		onUnavailable: func(chat, sender types.JID, id string) error {
+			// Force fallback to BuildHistorySyncRequest.
+			return errors.New("placeholder unavailable")
+		},
+		onHistory: func(info *types.MessageInfo, count int) error {
+			switch info.Chat.String() {
+			case chatAnchor:
+				return store.StoreMessage("DROPPED_WITH_ANCHOR", chatAnchor, "15550100330", "[Contact] Frank Anchor | Tel: +1 555-010-0335", anchorTS.Add(-time.Minute), false, "vcard", "", "", nil, nil, nil, 0)
+			case chatDBAnchor:
+				return store.StoreMessage("DROPPED_DB_ANCHOR", chatDBAnchor, "15550100331", "[Contact] Grace DB | Tel: +1 555-010-0336", dbAnchorTS.Add(-time.Minute), false, "vcard", "", "", nil, nil, nil, 0)
+			case chatNow:
+				return store.StoreMessage("NEW_LATEST_CARD", chatNow, "15550100332", "[Contact] Heidi Latest | Tel: +1 555-010-0337", fixedNow.Add(-time.Minute), false, "vcard", "", "", nil, nil, nil, 0)
+			}
+			return nil
+		},
+	}
+
+	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(fixedNow))
+	rec := postBackfill(handler, `{
+		"targets": [
+			{
+				"chat_jid": "15550100330@s.whatsapp.net",
+				"message_id": "DROPPED_WITH_ANCHOR",
+				"from_me": false,
+				"anchor_message_id": "CALLER_ANCHOR_1",
+				"anchor_timestamp": 1700003000,
+				"anchor_from_me": false,
+				"count": 200
+			},
+			{
+				"chat_jid": "15550100331@s.whatsapp.net",
+				"message_id": "DROPPED_DB_ANCHOR",
+				"anchor_message_id": "DB_ANCHOR_1",
+				"count": 25
+			},
+			{
+				"chat_jid": "15550100332@s.whatsapp.net"
+			}
+		]
+	}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp BackfillVCardResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Results) != 3 {
+		t.Fatalf("got %d results, want 3", len(resp.Results))
+	}
+
+	if !resp.Results[0].Stored || resp.Results[0].Method != "history_sync_anchor" || resp.Results[0].MatchedID != "DROPPED_WITH_ANCHOR" {
+		t.Fatalf("result[0] = %+v", resp.Results[0])
+	}
+	if !resp.Results[1].Stored || resp.Results[1].Method != "history_sync_anchor" || resp.Results[1].MatchedID != "DROPPED_DB_ANCHOR" {
+		t.Fatalf("result[1] = %+v", resp.Results[1])
+	}
+	if !resp.Results[2].Stored || resp.Results[2].Method != "history_sync_now" || resp.Results[2].MatchedID != "NEW_LATEST_CARD" {
+		t.Fatalf("result[2] = %+v", resp.Results[2])
+	}
+
+	if len(fake.historyCalls) != 3 {
+		t.Fatalf("got %d history calls, want 3", len(fake.historyCalls))
+	}
+	// Verify count capping (200 -> 50) and explicit caller anchor fields.
+	if fake.historyCalls[0].count != maxBackfillVCardCount || fake.historyCalls[0].info.ID != "CALLER_ANCHOR_1" || fake.historyCalls[0].info.Timestamp.Unix() != 1700003000 || fake.historyCalls[0].info.IsFromMe != false {
+		t.Fatalf("historyCalls[0] = %+v", fake.historyCalls[0])
+	}
+	// Verify DB-resolved anchor fields (timestamp and is_from_me=true from DB_ANCHOR_1).
+	if fake.historyCalls[1].count != 25 || fake.historyCalls[1].info.ID != "DB_ANCHOR_1" || fake.historyCalls[1].info.Timestamp.Unix() != dbAnchorTS.Unix() || !fake.historyCalls[1].info.IsFromMe {
+		t.Fatalf("historyCalls[1] = %+v", fake.historyCalls[1])
+	}
+	// Verify "now" cursor when no anchor was provided.
+	if fake.historyCalls[2].count != defaultBackfillVCardCount || fake.historyCalls[2].info.ID != "SYNTHETIC_NOW_CURSOR_ID" || !fake.historyCalls[2].info.IsFromMe || fake.historyCalls[2].info.Timestamp.Unix() != fixedNow.Add(2*time.Second).Unix() {
+		t.Fatalf("historyCalls[2] = %+v", fake.historyCalls[2])
+	}
+}
+
+func TestBackfillVCardDisconnectedAndNotFound(t *testing.T) {
+	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
+	bridgeToken = ""
+	bridgeTokenWarnOnly = false
+
+	chatJID := "15550100340@s.whatsapp.net"
+	store := newTestMessageStore(t, chatJID, "Synthetic NotFound Chat")
+
+	// 1. Disconnected client returns error without panicking.
+	disconnected := &fakeBackfillClient{connected: false, loggedIn: false}
+	h1 := newBackfillVCardHandler(disconnected, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
+	rec := postBackfill(h1, `{"targets":[{"chat_jid":"15550100340@s.whatsapp.net","message_id":"MISSING_1"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disconnected status = %d, want 200", rec.Code)
+	}
+	var resp1 BackfillVCardResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp1.Results[0].Status != "error" || resp1.Results[0].Stored || resp1.Results[0].Error != "client not connected" {
+		t.Fatalf("disconnected result = %+v", resp1.Results[0])
+	}
+
+	// 2. Connected client where neither peer request populates a vcard reports not_found.
+	connected := &fakeBackfillClient{connected: true, loggedIn: true}
+	h2 := newBackfillVCardHandler(connected, store, fastBackfillConfig(time.Unix(1700005000, 0).UTC()))
+	rec2 := postBackfill(h2, `{"targets":[{"chat_jid":"15550100340@s.whatsapp.net","message_id":"STILL_MISSING"}]}`, nil)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("not_found status = %d, want 200", rec2.Code)
+	}
+	var resp2 BackfillVCardResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp2.Results[0].Status != "not_found" || resp2.Results[0].Stored {
+		t.Fatalf("not_found result = %+v", resp2.Results[0])
+	}
+	if !bytes.Contains(rec2.Body.Bytes(), []byte(`"stored":false`)) {
+		t.Fatalf("expected stored:false in JSON response: %s", rec2.Body.String())
 	}
 }
