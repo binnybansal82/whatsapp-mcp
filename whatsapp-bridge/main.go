@@ -147,6 +147,39 @@ func resolveToPN(client *whatsmeow.Client, jid types.JID) types.JID {
 	return jid
 }
 
+// resolveLiveSender returns the phone-number user string for a live message sender
+// whenever resolvable, falling back to the raw sender user (e.g. unmapped LID or newsletter).
+func resolveLiveSender(
+	isFromMe bool,
+	isGroup bool,
+	sender types.JID,
+	senderAlt types.JID,
+	resolvedChat types.JID,
+	selfUser string,
+	lookupPN func(types.JID) (types.JID, bool),
+) string {
+	if isFromMe && selfUser != "" {
+		return selfUser
+	}
+	if sender.Server == "s.whatsapp.net" && sender.User != "" {
+		return sender.User
+	}
+	if sender.Server == "lid" {
+		if lookupPN != nil {
+			if pn, ok := lookupPN(sender); ok && !pn.IsEmpty() && pn.User != "" {
+				return pn.User
+			}
+		}
+		if senderAlt.Server == "s.whatsapp.net" && senderAlt.User != "" {
+			return senderAlt.User
+		}
+		if !isFromMe && !isGroup && resolvedChat.Server == "s.whatsapp.net" && resolvedChat.User != "" {
+			return resolvedChat.User
+		}
+	}
+	return sender.User
+}
+
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
@@ -570,7 +603,31 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// status (written on the PN) applies to the live thread, not a LID twin.
 	chat := resolveToPN(client, msg.Info.Chat)
 	chatJID := chat.String()
-	sender := msg.Info.Sender.User
+	var selfUser string
+	var lookupPN func(types.JID) (types.JID, bool)
+	if client != nil && client.Store != nil {
+		if client.Store.ID != nil {
+			selfUser = client.Store.ID.User
+		}
+		if client.Store.LIDs != nil {
+			lookupPN = func(lid types.JID) (types.JID, bool) {
+				pn, err := client.Store.LIDs.GetPNForLID(context.Background(), lid)
+				if err != nil || pn.IsEmpty() {
+					return types.JID{}, false
+				}
+				return pn, true
+			}
+		}
+	}
+	sender := resolveLiveSender(
+		msg.Info.IsFromMe,
+		msg.Info.IsGroup,
+		msg.Info.Sender,
+		msg.Info.SenderAlt,
+		chat,
+		selfUser,
+		lookupPN,
+	)
 
 	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
 	name := GetChatName(client, messageStore, chat, chatJID, nil, sender, logger)
