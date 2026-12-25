@@ -19,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
@@ -723,13 +724,16 @@ func parseVCard(vcard string) parsedVCard {
 		}
 		propName = strings.ToUpper(propName)
 
-		var waid string
+		var waid, charset string
 		isQP := false
 		for _, param := range propParts[1:] {
 			p := strings.TrimSpace(param)
 			upperP := strings.ToUpper(p)
 			if strings.HasPrefix(upperP, "WAID=") {
 				waid = strings.TrimSpace(p[5:])
+			}
+			if strings.HasPrefix(upperP, "CHARSET=") {
+				charset = strings.Trim(strings.TrimSpace(upperP[8:]), `"'`)
 			}
 			if upperP == "QUOTED-PRINTABLE" || strings.HasPrefix(upperP, "ENCODING=QUOTED-PRINTABLE") {
 				isQP = true
@@ -739,7 +743,18 @@ func parseVCard(vcard string) parsedVCard {
 		if isQP && rawVal != "" {
 			var decoded bytes.Buffer
 			if _, err := decoded.ReadFrom(quotedprintable.NewReader(strings.NewReader(rawVal))); err == nil {
-				rawVal = strings.TrimSpace(decoded.String())
+				decodedBytes := decoded.Bytes()
+				switch {
+				case utf8.Valid(decodedBytes):
+					rawVal = strings.TrimSpace(string(decodedBytes))
+				case charset == "ISO-8859-1" || charset == "LATIN1" || charset == "LATIN-1":
+					var b strings.Builder
+					b.Grow(len(decodedBytes))
+					for _, c := range decodedBytes {
+						b.WriteRune(rune(c))
+					}
+					rawVal = strings.TrimSpace(b.String())
+				}
 			}
 		}
 
@@ -842,11 +857,11 @@ func formatContactCard(cm *waProto.ContactMessage) string {
 	}
 
 	if len(parts) > 0 {
-		return "[Contact] " + strings.Join(parts, " | ")
+		return strings.ToValidUTF8("[Contact] "+strings.Join(parts, " | "), "\uFFFD")
 	}
 	if vcard != "" {
 		if snippet := collapseWhitespace(vcard); snippet != "" {
-			return "[Contact] " + truncateRunes(snippet, 200)
+			return strings.ToValidUTF8("[Contact] "+truncateRunes(snippet, 200), "\uFFFD")
 		}
 	}
 	return "[Contact]"
@@ -874,7 +889,7 @@ func extractContact(msg *waProto.Message) (content string, mediaType string) {
 			return strings.Join(cards, "\n"), "vcard"
 		}
 		if dn := strings.TrimSpace(arr.GetDisplayName()); dn != "" {
-			return "[Contact] " + dn, "vcard"
+			return strings.ToValidUTF8("[Contact] "+dn, "\uFFFD"), "vcard"
 		}
 		return "[Contact]", "vcard"
 	}

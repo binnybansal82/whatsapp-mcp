@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
@@ -397,6 +398,78 @@ func TestExtractContactMissingAndMalformedVCards(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got, mt := extractContact(tc.msg)
+			if got != tc.want || mt != "vcard" {
+				t.Fatalf("got (%q, %q), want (%q, %q)", got, mt, tc.want, "vcard")
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("got invalid UTF-8: %q", got)
+			}
+		})
+	}
+}
+
+func TestExtractContactQuotedPrintableUTF8Safety(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  *waProto.Message
+		want string
+	}{
+		{
+			name: "iso-8859-1 quoted-printable converts to valid utf8",
+			msg: &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{
+					DisplayName: proto.String("Test Contact"),
+					Vcard: proto.String(strings.Join([]string{
+						"BEGIN:VCARD",
+						"VERSION:2.1",
+						"FN:Test Contact",
+						"ORG;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:Caf=E9",
+						"TEL;CELL:+1 555-010-0110",
+						"END:VCARD",
+					}, "\n")),
+				},
+			},
+			want: "[Contact] Test Contact | Tel: +1 555-010-0110 | Org: Café",
+		},
+		{
+			name: "utf-8 quoted-printable decodes cleanly",
+			msg: &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{
+					Vcard: proto.String(strings.Join([]string{
+						"BEGIN:VCARD",
+						"VERSION:2.1",
+						"FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Ren=C3=A9 Sample",
+						"TEL:+1 555-010-0111",
+						"END:VCARD",
+					}, "\n")),
+				},
+			},
+			want: "[Contact] René Sample | Tel: +1 555-010-0111",
+		},
+		{
+			name: "unknown charset non-utf8 quoted-printable retains printable value",
+			msg: &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{
+					DisplayName: proto.String("Test Contact"),
+					Vcard: proto.String(strings.Join([]string{
+						"BEGIN:VCARD",
+						"VERSION:2.1",
+						"ORG;CHARSET=X-UNKNOWN;ENCODING=QUOTED-PRINTABLE:Caf=E9",
+						"TEL:+1 555-010-0112",
+						"END:VCARD",
+					}, "\n")),
+				},
+			},
+			want: "[Contact] Test Contact | Tel: +1 555-010-0112 | Org: Caf=E9",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, mt := extractContact(tc.msg)
+			if !utf8.ValidString(got) {
+				t.Fatalf("expected valid UTF-8, got %q", got)
+			}
 			if got != tc.want || mt != "vcard" {
 				t.Fatalf("got (%q, %q), want (%q, %q)", got, mt, tc.want, "vcard")
 			}
