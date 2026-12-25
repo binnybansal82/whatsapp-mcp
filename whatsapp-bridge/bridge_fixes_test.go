@@ -672,12 +672,15 @@ func TestStoreMessageVCardUpgradeAndProtection(t *testing.T) {
 		t.Fatalf("upgraded null row: got (%q, %q), want (%q, %q)", content, mediaType, fullVCardNull, "vcard")
 	}
 
-	// 3. Normal text message is NOT overwritten by another text message.
+	// 3. Normal text message is NOT overwritten by another text message OR an unrelated vCard.
 	if err := store.StoreMessage("TXT_1", chatJID, "15550100201", "original text", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatalf("seed text row: %v", err)
 	}
 	if err := store.StoreMessage("TXT_1", chatJID, "15550100201", "replacement text", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatalf("re-insert text row: %v", err)
+	}
+	if err := store.StoreMessage("TXT_1", chatJID, "15550100201", "[Contact] Alice Example | Tel: +1 555-010-0202", ts, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("re-insert vcard over text row: %v", err)
 	}
 	if err := store.db.QueryRow("SELECT content, media_type FROM messages WHERE id = 'TXT_1' AND chat_jid = ?", chatJID).Scan(&content, &mediaType); err != nil {
 		t.Fatalf("query text row: %v", err)
@@ -711,18 +714,32 @@ func TestStoreMessageVCardUpgradeAndProtection(t *testing.T) {
 		t.Fatalf("image row overwritten: got (%q, %q)", content, mediaType)
 	}
 
-	// 6. Malformed/empty "[Contact]" vcard does NOT overwrite a name-only row.
+	// 6. Malformed/empty "[Contact]" or display-name-only "[Contact] Carol Test" does NOT promote a legacy row,
+	// leaving it eligible for a subsequent full vCard with phone details.
 	if err := store.StoreMessage("VC_EMPTY_1", chatJID, "15550100201", "Carol Test", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatalf("seed carol row: %v", err)
 	}
 	if err := store.StoreMessage("VC_EMPTY_1", chatJID, "15550100201", "[Contact]", ts, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatalf("re-insert empty contact row: %v", err)
 	}
+	if err := store.StoreMessage("VC_EMPTY_1", chatJID, "15550100201", "[Contact] Carol Test", ts, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("re-insert name-only vcard row: %v", err)
+	}
 	if err := store.db.QueryRow("SELECT content, media_type FROM messages WHERE id = 'VC_EMPTY_1' AND chat_jid = ?", chatJID).Scan(&content, &mediaType); err != nil {
-		t.Fatalf("query carol row: %v", err)
+		t.Fatalf("query carol row after partial resend: %v", err)
 	}
 	if content != "Carol Test" || mediaType != "" {
-		t.Fatalf("name-only row downgraded by empty [Contact]: got (%q, %q)", content, mediaType)
+		t.Fatalf("name-only row prematurely promoted: got (%q, %q)", content, mediaType)
+	}
+	carolFull := "[Contact] Carol Test | Tel: +1 555-010-0205"
+	if err := store.StoreMessage("VC_EMPTY_1", chatJID, "15550100201", carolFull, ts, false, "vcard", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("upgrade carol row with full vcard: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT content, media_type FROM messages WHERE id = 'VC_EMPTY_1' AND chat_jid = ?", chatJID).Scan(&content, &mediaType); err != nil {
+		t.Fatalf("query carol row after full vcard: %v", err)
+	}
+	if content != carolFull || mediaType != "vcard" {
+		t.Fatalf("carol row not upgraded after partial resend: got (%q, %q)", content, mediaType)
 	}
 }
 
@@ -1170,5 +1187,109 @@ func TestBackfillVCardDisconnectedAndNotFound(t *testing.T) {
 	}
 	if !bytes.Contains(rec2.Body.Bytes(), []byte(`"stored":false`)) {
 		t.Fatalf("expected stored:false in JSON response: %s", rec2.Body.String())
+	}
+}
+
+func TestBackfillVCardCandidateFilteringClaimingAndSelfSender(t *testing.T) {
+	defer func(old string, warn bool) { bridgeToken, bridgeTokenWarnOnly = old, warn }(bridgeToken, bridgeTokenWarnOnly)
+	bridgeToken = ""
+	bridgeTokenWarnOnly = false
+
+	chatFilter := "15550100350@s.whatsapp.net"
+	chatAmbig := "15550100351@s.whatsapp.net"
+	chatSelfDM := "15550100352@s.whatsapp.net"
+	store := newTestMessageStore(t, chatFilter, "Synthetic Filter Chat")
+	if _, err := store.db.Exec(`INSERT INTO chats (jid, name, locked) VALUES (?, ?, 0), (?, ?, 0)`, chatAmbig, "Synthetic Ambig Chat", chatSelfDM, "Synthetic Self DM"); err != nil {
+		t.Fatalf("seed chats: %v", err)
+	}
+
+	anchorTS := time.Unix(1700004000, 0).UTC()
+	fixedNow := time.Unix(1700005000, 0).UTC()
+
+	fake := &fakeBackfillClient{
+		connected: true,
+		loggedIn:  true,
+		onUnavailable: func(chat, sender types.JID, id string) error {
+			if id == "DROPPED_SELF_DM" {
+				return store.StoreMessage(id, chat.String(), "15550100001", "[Contact] Self Sent | Tel: +1 555-010-0359", anchorTS, true, "vcard", "", "", nil, nil, nil, 0)
+			}
+			return nil
+		},
+		onHistory: func(info *types.MessageInfo, count int) error {
+			switch info.Chat.String() {
+			case chatFilter:
+				// Insert a card NEWER than anchor (must be rejected), a card with wrong direction (must be rejected),
+				// and ONE matching card older than anchor sent by self (must be claimed by only one target).
+				_ = store.StoreMessage("TOO_NEW_CARD", chatFilter, "15550100001", "[Contact] Too New | Tel: +1 555-010-0351", anchorTS.Add(time.Minute), true, "vcard", "", "", nil, nil, nil, 0)
+				_ = store.StoreMessage("WRONG_DIR_CARD", chatFilter, "15550100350", "[Contact] Wrong Dir | Tel: +1 555-010-0352", anchorTS.Add(-time.Minute), false, "vcard", "", "", nil, nil, nil, 0)
+				_ = store.StoreMessage("MATCH_ONE_CARD", chatFilter, "15550100001", "[Contact] Matched One | Tel: +1 555-010-0353", anchorTS.Add(-2*time.Minute), true, "vcard", "", "", nil, nil, nil, 0)
+			case chatAmbig:
+				// Insert TWO unseen matching cards in the same chat -> must report ambiguous.
+				_ = store.StoreMessage("AMBIG_1", chatAmbig, "15550100351", "[Contact] Ambig One | Tel: +1 555-010-0354", fixedNow.Add(-time.Minute), false, "vcard", "", "", nil, nil, nil, 0)
+				_ = store.StoreMessage("AMBIG_2", chatAmbig, "15550100351", "[Contact] Ambig Two | Tel: +1 555-010-0355", fixedNow.Add(-2*time.Minute), false, "vcard", "", "", nil, nil, nil, 0)
+			}
+			return nil
+		},
+	}
+
+	handler := newBackfillVCardHandler(fake, store, fastBackfillConfig(fixedNow))
+	rec := postBackfill(handler, `{
+		"targets": [
+			{
+				"chat_jid": "15550100350@s.whatsapp.net",
+				"sender": "15550100001@s.whatsapp.net",
+				"from_me": true,
+				"anchor_message_id": "ANCHOR_F",
+				"anchor_timestamp": 1700004000,
+				"anchor_from_me": false
+			},
+			{
+				"chat_jid": "15550100350@s.whatsapp.net",
+				"sender": "15550100001@s.whatsapp.net",
+				"from_me": true,
+				"anchor_message_id": "ANCHOR_F",
+				"anchor_timestamp": 1700004000,
+				"anchor_from_me": false
+			},
+			{
+				"chat_jid": "15550100351@s.whatsapp.net"
+			},
+			{
+				"chat_jid": "15550100352@s.whatsapp.net",
+				"message_id": "DROPPED_SELF_DM",
+				"sender": "15550100001@s.whatsapp.net"
+			}
+		]
+	}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp BackfillVCardResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Results) != 4 {
+		t.Fatalf("got %d results, want 4", len(resp.Results))
+	}
+
+	// Target 0 claims MATCH_ONE_CARD (ignoring TOO_NEW_CARD and WRONG_DIR_CARD).
+	if resp.Results[0].Status != "stored" || !resp.Results[0].Stored || resp.Results[0].MatchedID != "MATCH_ONE_CARD" {
+		t.Fatalf("result[0] = %+v, want stored MATCH_ONE_CARD", resp.Results[0])
+	}
+	// Target 1 in the same chat cannot double-claim MATCH_ONE_CARD -> not_found.
+	if resp.Results[1].Status != "not_found" || resp.Results[1].Stored || resp.Results[1].MatchedID != "" {
+		t.Fatalf("result[1] = %+v, want not_found without double-claiming", resp.Results[1])
+	}
+	// Target 2 sees two matching cards -> ambiguous.
+	if resp.Results[2].Status != "ambiguous" || resp.Results[2].Stored {
+		t.Fatalf("result[2] = %+v, want ambiguous", resp.Results[2])
+	}
+	// Target 3 (missing DM card with sender supplied and from_me omitted) passes the supplied self JID through.
+	if resp.Results[3].Status != "stored" || !resp.Results[3].Stored {
+		t.Fatalf("result[3] = %+v, want stored", resp.Results[3])
+	}
+	if len(fake.unavailableCalls) != 1 || fake.unavailableCalls[0].sender.String() != "15550100001@s.whatsapp.net" {
+		t.Fatalf("unavailableCalls = %+v, want supplied self sender preserved", fake.unavailableCalls)
 	}
 }

@@ -201,17 +201,21 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 					AND excluded.content != ''
 				THEN excluded.content
 				WHEN (messages.media_type IS NULL OR messages.media_type = '')
+					AND trim(coalesce(messages.content, '')) != ''
 					AND excluded.media_type = 'vcard'
-					AND length(excluded.content) > 10
-					AND substr(excluded.content, 1, 10) = '[Contact] '
+					AND length(excluded.content) > 13 + length(trim(messages.content))
+					AND lower(substr(excluded.content, 1, 13 + length(trim(messages.content)))) =
+						lower('[Contact] ' || trim(messages.content) || ' | ')
 				THEN excluded.content
 				ELSE messages.content
 			END,
 			media_type = CASE
 				WHEN (messages.media_type IS NULL OR messages.media_type = '')
+					AND trim(coalesce(messages.content, '')) != ''
 					AND excluded.media_type = 'vcard'
-					AND length(excluded.content) > 10
-					AND substr(excluded.content, 1, 10) = '[Contact] '
+					AND length(excluded.content) > 13 + length(trim(messages.content))
+					AND lower(substr(excluded.content, 1, 13 + length(trim(messages.content)))) =
+						lower('[Contact] ' || trim(messages.content) || ' | ')
 				THEN excluded.media_type
 				ELSE messages.media_type
 			END,

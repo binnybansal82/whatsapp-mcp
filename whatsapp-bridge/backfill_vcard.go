@@ -234,26 +234,70 @@ func (store *MessageStore) listVCardMessageIDs(chatJID string) (map[string]bool,
 	return ids, rows.Err()
 }
 
-func (store *MessageStore) findNewVCardMessage(chatJID string, existingIDs map[string]bool) (id, content string, found bool, err error) {
+type vcardCandidateFilter struct {
+	anchorMessageID string
+	anchorTimestamp time.Time
+	fromMe          *bool
+	senderUser      string
+}
+
+type vcardCandidate struct {
+	ID        string
+	Content   string
+	Sender    string
+	IsFromMe  bool
+	Timestamp time.Time
+}
+
+func normalizeSenderUser(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "@") {
+		if jid, err := types.ParseJID(raw); err == nil && jid.User != "" {
+			return jid.User
+		}
+	}
+	if idx := strings.IndexByte(raw, ':'); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(raw)
+}
+
+func (store *MessageStore) findMatchingNewVCardMessages(chatJID string, claimedIDs map[string]bool, filter vcardCandidateFilter) ([]vcardCandidate, error) {
 	rows, err := store.db.Query(
-		"SELECT id, coalesce(content, '') FROM messages WHERE chat_jid = ? AND media_type = 'vcard' ORDER BY timestamp DESC",
+		"SELECT id, coalesce(content, ''), coalesce(sender, ''), coalesce(is_from_me, 0), timestamp FROM messages WHERE chat_jid = ? AND media_type = 'vcard' ORDER BY timestamp DESC",
 		chatJID,
 	)
 	if err != nil {
-		return "", "", false, err
+		return nil, err
 	}
 	defer rows.Close()
 
+	var matches []vcardCandidate
 	for rows.Next() {
-		var rowID, rowContent string
-		if err := rows.Scan(&rowID, &rowContent); err != nil {
-			return "", "", false, err
+		var c vcardCandidate
+		if err := rows.Scan(&c.ID, &c.Content, &c.Sender, &c.IsFromMe, &c.Timestamp); err != nil {
+			return nil, err
 		}
-		if !existingIDs[rowID] {
-			return rowID, rowContent, true, nil
+		if claimedIDs[c.ID] {
+			continue
 		}
+		if filter.anchorMessageID != "" {
+			if c.ID == filter.anchorMessageID || c.Timestamp.Unix() > filter.anchorTimestamp.Unix() {
+				continue
+			}
+		}
+		if filter.fromMe != nil && c.IsFromMe != *filter.fromMe {
+			continue
+		}
+		if filter.senderUser != "" && normalizeSenderUser(c.Sender) != filter.senderUser {
+			continue
+		}
+		matches = append(matches, c)
 	}
-	return "", "", false, rows.Err()
+	return matches, rows.Err()
 }
 
 func parseStrictChatJID(raw string) (types.JID, error) {
@@ -270,16 +314,24 @@ func parseStrictChatJID(raw string) (types.JID, error) {
 
 // resolveUnavailableSenderJID returns the sender JID to pass to
 // whatsmeow's BuildUnavailableMessageRequest so BuildMessageKey sets
-// FromMe accurately. Passing EmptyJID sets FromMe=true; passing a non-own
-// JID sets FromMe=false (and Participant for group chats).
-func resolveUnavailableSenderJID(chatJID types.JID, sender string, fromMe bool) types.JID {
-	if fromMe {
-		return types.EmptyJID
+// FromMe accurately. When direction is known: fromMe=true passes EmptyJID
+// (FromMe=true), fromMe=false passes chatJID for DMs or participant for groups.
+// When direction is unknown (fromMe == nil), a supplied sender is parsed and
+// passed through so BuildMessageKey can match it against the client's own ID/LID.
+func resolveUnavailableSenderJID(chatJID types.JID, sender string, fromMe *bool) types.JID {
+	if fromMe != nil {
+		if *fromMe {
+			return types.EmptyJID
+		}
+		if chatJID.Server == types.DefaultUserServer || chatJID.Server == types.HiddenUserServer {
+			return chatJID
+		}
+		return parseProbablySenderJID(sender, chatJID.String())
 	}
-	if chatJID.Server == types.DefaultUserServer || chatJID.Server == types.HiddenUserServer {
-		return chatJID
+	if strings.TrimSpace(sender) != "" {
+		return parseProbablySenderJID(sender, chatJID.String())
 	}
-	return parseProbablySenderJID(sender, chatJID.String())
+	return chatJID
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) bool {
@@ -332,27 +384,28 @@ func newBackfillVCardHandler(client vcardBackfillClient, messageStore *MessageSt
 		}
 
 		type pendingTarget struct {
-			idx              int
-			chatJID          types.JID
-			dbChatJID        string
-			messageID        string
-			sender           string
-			fromMe           bool
-			anchorMessageID  string
-			anchorTimestamp  time.Time
-			anchorFromMe     bool
-			count            int
-			existingVCardIDs map[string]bool
-			unavailableSent  bool
-			unavailableErr   string
-			historySent      bool
-			historyMethod    string
-			historyErr       string
-			done             bool
+			idx             int
+			chatJID         types.JID
+			dbChatJID       string
+			messageID       string
+			sender          string
+			fromMe          *bool
+			anchorMessageID string
+			anchorTimestamp time.Time
+			anchorFromMe    bool
+			count           int
+			unavailableSent bool
+			unavailableErr  string
+			historySent     bool
+			historyMethod   string
+			historyErr      string
+			ambiguous       bool
+			done            bool
 		}
 
 		results := make([]BackfillVCardResult, len(req.Targets))
 		pending := make([]*pendingTarget, 0, len(req.Targets))
+		claimedByChat := make(map[string]map[string]bool)
 
 		for i, rawTarget := range req.Targets {
 			chatStr := strings.TrimSpace(rawTarget.ChatJID)
@@ -448,8 +501,11 @@ func newBackfillVCardHandler(client vcardBackfillClient, messageStore *MessageSt
 				}
 			}
 
-			var fromMe bool
-			var existingIDs map[string]bool
+			var fromMePtr *bool
+			if rawTarget.FromMe != nil {
+				v := *rawTarget.FromMe
+				fromMePtr = &v
+			}
 			if msgID != "" {
 				existing, found, err := messageStore.getStoredMessageMeta(msgID, dbChatJID)
 				if err != nil {
@@ -467,36 +523,37 @@ func newBackfillVCardHandler(client vcardBackfillClient, messageStore *MessageSt
 					results[i].Method = "existing"
 					continue
 				}
-				if rawTarget.FromMe != nil {
-					fromMe = *rawTarget.FromMe
-				} else if found {
-					fromMe = existing.IsFromMe
+				if fromMePtr == nil && found {
+					v := existing.IsFromMe
+					fromMePtr = &v
 				}
 				if senderStr == "" && found {
 					senderStr = existing.Sender
 				}
 			} else {
-				existingIDs, err = messageStore.listVCardMessageIDs(dbChatJID)
-				if err != nil {
-					results[i].Status = "error"
-					results[i].Method = "none"
-					results[i].Error = fmt.Sprintf("failed to list existing vcards: %v", err)
-					continue
+				if _, ok := claimedByChat[dbChatJID]; !ok {
+					existingIDs, err := messageStore.listVCardMessageIDs(dbChatJID)
+					if err != nil {
+						results[i].Status = "error"
+						results[i].Method = "none"
+						results[i].Error = fmt.Sprintf("failed to list existing vcards: %v", err)
+						continue
+					}
+					claimedByChat[dbChatJID] = existingIDs
 				}
 			}
 
 			pending = append(pending, &pendingTarget{
-				idx:              i,
-				chatJID:          resolvedChat,
-				dbChatJID:        dbChatJID,
-				messageID:        msgID,
-				sender:           senderStr,
-				fromMe:           fromMe,
-				anchorMessageID:  anchorID,
-				anchorTimestamp:  anchorTS,
-				anchorFromMe:     anchorFromMe,
-				count:            count,
-				existingVCardIDs: existingIDs,
+				idx:             i,
+				chatJID:         resolvedChat,
+				dbChatJID:       dbChatJID,
+				messageID:       msgID,
+				sender:          senderStr,
+				fromMe:          fromMePtr,
+				anchorMessageID: anchorID,
+				anchorTimestamp: anchorTS,
+				anchorFromMe:    anchorFromMe,
+				count:           count,
 			})
 		}
 
@@ -511,24 +568,43 @@ func newBackfillVCardHandler(client vcardBackfillClient, messageStore *MessageSt
 					results[pt.idx].MatchedID = pt.messageID
 					results[pt.idx].Method = method
 					results[pt.idx].Error = ""
+					if claimed, ok := claimedByChat[pt.dbChatJID]; ok {
+						claimed[pt.messageID] = true
+					}
 					pt.done = true
 					return true
 				}
 				return false
 			}
-			id, content, found, err := messageStore.findNewVCardMessage(pt.dbChatJID, pt.existingVCardIDs)
-			if err == nil && found {
-				results[pt.idx].Status = "stored"
-				results[pt.idx].Stored = true
-				results[pt.idx].MediaType = "vcard"
-				results[pt.idx].Content = content
-				results[pt.idx].MatchedID = id
+			filter := vcardCandidateFilter{
+				anchorMessageID: pt.anchorMessageID,
+				anchorTimestamp: pt.anchorTimestamp,
+				fromMe:          pt.fromMe,
+				senderUser:      normalizeSenderUser(pt.sender),
+			}
+			matches, err := messageStore.findMatchingNewVCardMessages(pt.dbChatJID, claimedByChat[pt.dbChatJID], filter)
+			if err != nil || len(matches) == 0 {
+				return false
+			}
+			if len(matches) > 1 {
+				pt.ambiguous = true
+				results[pt.idx].Status = "ambiguous"
+				results[pt.idx].Stored = false
 				results[pt.idx].Method = method
-				results[pt.idx].Error = ""
+				results[pt.idx].Error = "multiple candidate vcard rows matched; specify message_id or narrower filters"
 				pt.done = true
 				return true
 			}
-			return false
+			claimedByChat[pt.dbChatJID][matches[0].ID] = true
+			results[pt.idx].Status = "stored"
+			results[pt.idx].Stored = true
+			results[pt.idx].MediaType = "vcard"
+			results[pt.idx].Content = matches[0].Content
+			results[pt.idx].MatchedID = matches[0].ID
+			results[pt.idx].Method = method
+			results[pt.idx].Error = ""
+			pt.done = true
+			return true
 		}
 
 		if len(pending) > 0 && (client == nil || !client.IsConnected() || !client.IsLoggedIn()) {
@@ -554,8 +630,12 @@ func newBackfillVCardHandler(client vcardBackfillClient, messageStore *MessageSt
 			}
 			pt.unavailableSent = true
 			unavailableCount++
-			fmt.Printf("backfill-vcard: requested unavailable message %s in %s (from_me=%v)\n",
-				pt.messageID, maskJID(pt.dbChatJID), pt.fromMe)
+			fromMeLog := "unknown"
+			if pt.fromMe != nil {
+				fromMeLog = strconv.FormatBool(*pt.fromMe)
+			}
+			fmt.Printf("backfill-vcard: requested unavailable message %s in %s (from_me=%s)\n",
+				pt.messageID, maskJID(pt.dbChatJID), fromMeLog)
 		}
 
 		if unavailableCount > 0 {
