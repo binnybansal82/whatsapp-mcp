@@ -1293,3 +1293,225 @@ func TestBackfillVCardCandidateFilteringClaimingAndSelfSender(t *testing.T) {
 		t.Fatalf("unavailableCalls = %+v, want supplied self sender preserved", fake.unavailableCalls)
 	}
 }
+
+func TestStoreChatPreservesNewerLastMessageTime(t *testing.T) {
+	chatLocked := "15550100360@s.whatsapp.net"
+	chatActive := "15550100361@s.whatsapp.net"
+	chatTZ := "15550100362@s.whatsapp.net"
+
+	store := newTestMessageStore(t, chatActive, "Synthetic Active Chat")
+
+	// 1. Existing chat with NULL last_message_time (e.g. created via SetChatLocked)
+	// must accept the first non-null timestamp.
+	if err := store.SetChatLocked(chatLocked, true); err != nil {
+		t.Fatalf("SetChatLocked: %v", err)
+	}
+	firstTS := time.Unix(1700004000, 0).UTC()
+	if err := store.StoreChat(chatLocked, "Synthetic Locked Chat", firstTS); err != nil {
+		t.Fatalf("StoreChat null->ts: %v", err)
+	}
+	var gotLocked time.Time
+	if err := store.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, chatLocked).Scan(&gotLocked); err != nil {
+		t.Fatalf("query locked chat: %v", err)
+	}
+	if !gotLocked.Equal(firstTS) {
+		t.Fatalf("locked chat last_message_time = %v, want %v", gotLocked, firstTS)
+	}
+
+	// 2. Active chat with newer timestamp must NOT move backwards when an older
+	// timestamp is stored, and MUST advance when a newer timestamp arrives.
+	recentTS := time.Unix(1700005000, 0).UTC()
+	olderTS := time.Unix(1700002000, 0).UTC()
+	newerTS := time.Unix(1700006000, 0).UTC()
+
+	if err := store.StoreChat(chatActive, "Synthetic Active Chat", recentTS); err != nil {
+		t.Fatalf("StoreChat recent: %v", err)
+	}
+	if err := store.StoreChat(chatActive, "Synthetic Active Chat", olderTS); err != nil {
+		t.Fatalf("StoreChat older: %v", err)
+	}
+	var gotActive time.Time
+	if err := store.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, chatActive).Scan(&gotActive); err != nil {
+		t.Fatalf("query active chat after older: %v", err)
+	}
+	if !gotActive.Equal(recentTS) {
+		t.Fatalf("after older StoreChat: last_message_time = %v, want %v", gotActive, recentTS)
+	}
+
+	if err := store.StoreChat(chatActive, "Synthetic Active Chat", newerTS); err != nil {
+		t.Fatalf("StoreChat newer: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, chatActive).Scan(&gotActive); err != nil {
+		t.Fatalf("query active chat after newer: %v", err)
+	}
+	if !gotActive.Equal(newerTS) {
+		t.Fatalf("after newer StoreChat: last_message_time = %v, want %v", gotActive, newerTS)
+	}
+
+	// 3. Timezone-aware comparison: an existing +08:00 timestamp (18:00+08:00 == 10:00Z)
+	// must be advanced by a genuinely newer UTC timestamp (11:00Z), even though
+	// "11:00" is lexicographically smaller than "18:00", and must NOT move backwards
+	// for an older UTC timestamp (09:00Z).
+	plus8 := time.FixedZone("UTC+8", 8*3600)
+	t10ZInPlus8 := time.Date(2026, 12, 25, 18, 0, 0, 0, plus8)
+	t09Z := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	t11Z := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+
+	if err := store.StoreChat(chatTZ, "Synthetic TZ Chat", t10ZInPlus8); err != nil {
+		t.Fatalf("StoreChat tz initial: %v", err)
+	}
+	if err := store.StoreChat(chatTZ, "Synthetic TZ Chat", t09Z); err != nil {
+		t.Fatalf("StoreChat tz older: %v", err)
+	}
+	var gotTZ time.Time
+	if err := store.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, chatTZ).Scan(&gotTZ); err != nil {
+		t.Fatalf("query tz chat after older: %v", err)
+	}
+	if !gotTZ.Equal(t10ZInPlus8) {
+		t.Fatalf("after older UTC StoreChat: last_message_time = %v, want %v", gotTZ, t10ZInPlus8)
+	}
+
+	if err := store.StoreChat(chatTZ, "Synthetic TZ Chat", t11Z); err != nil {
+		t.Fatalf("StoreChat tz newer: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, chatTZ).Scan(&gotTZ); err != nil {
+		t.Fatalf("query tz chat after newer: %v", err)
+	}
+	if !gotTZ.Equal(t11Z) {
+		t.Fatalf("after newer UTC StoreChat: last_message_time = %v, want %v", gotTZ, t11Z)
+	}
+}
+
+func TestHandleHistorySyncOlderPagePreservesActiveChatLastMessageTime(t *testing.T) {
+	activeChat := "15550100370@s.whatsapp.net"
+	freshChat := "120363000000000371@g.us"
+	store := newTestMessageStore(t, activeChat, "Synthetic Active History Chat")
+
+	recentTS := time.Unix(1700005000, 0)
+	if err := store.StoreChat(activeChat, "Synthetic Active History Chat", recentTS); err != nil {
+		t.Fatalf("seed active chat: %v", err)
+	}
+	if err := store.StoreMessage("RECENT_MSG_1", activeChat, "15550100370", "recent text", recentTS, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed recent message: %v", err)
+	}
+
+	// Deliver an older history sync page for activeChat (with a recovered vCard)
+	// plus a brand-new chat with two unsorted historical messages.
+	olderTS1 := uint64(1700002000)
+	olderTS2 := uint64(1700002500)
+	freshTS1 := uint64(1700001000)
+	freshTS2 := uint64(1700003000)
+
+	histEvt := &events.HistorySync{
+		Data: &waHistorySync.HistorySync{
+			Conversations: []*waHistorySync.Conversation{
+				{
+					ID: proto.String(activeChat),
+					Messages: []*waHistorySync.HistorySyncMsg{
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waProto.MessageKey{
+									RemoteJID: proto.String(activeChat),
+									ID:        proto.String("HIST_OLD_VCARD"),
+									FromMe:    proto.Bool(false),
+								},
+								MessageTimestamp: proto.Uint64(olderTS1),
+								Message: &waProto.Message{
+									ContactMessage: &waProto.ContactMessage{
+										DisplayName: proto.String("Synthetic Contact"),
+										Vcard:       proto.String("BEGIN:VCARD\nVERSION:3.0\nFN:Synthetic Contact\nTEL:+1 555-010-0379\nEND:VCARD"),
+									},
+								},
+							},
+						},
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waProto.MessageKey{
+									RemoteJID: proto.String(activeChat),
+									ID:        proto.String("HIST_OLD_TEXT"),
+									FromMe:    proto.Bool(false),
+								},
+								MessageTimestamp: proto.Uint64(olderTS2),
+								Message: &waProto.Message{
+									Conversation: proto.String("older historical message"),
+								},
+							},
+						},
+					},
+				},
+				{
+					ID:   proto.String(freshChat),
+					Name: proto.String("Synthetic Fresh Chat"),
+					Messages: []*waHistorySync.HistorySyncMsg{
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waProto.MessageKey{
+									RemoteJID: proto.String(freshChat),
+									ID:        proto.String("FRESH_OLD"),
+									FromMe:    proto.Bool(false),
+								},
+								MessageTimestamp: proto.Uint64(freshTS1),
+								Message: &waProto.Message{
+									Conversation: proto.String("first fresh msg"),
+								},
+							},
+						},
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waProto.MessageKey{
+									RemoteJID: proto.String(freshChat),
+									ID:        proto.String("FRESH_NEW"),
+									FromMe:    proto.Bool(false),
+								},
+								MessageTimestamp: proto.Uint64(freshTS2),
+								Message: &waProto.Message{
+									Conversation: proto.String("newer fresh msg"),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	handleHistorySync(nil, store, histEvt, waLog.Noop)
+
+	// Historical vCard must have been stored, while activeChat's last_message_time stays at recentTS.
+	var storedContent string
+	if err := store.db.QueryRow(`SELECT content FROM messages WHERE id = 'HIST_OLD_VCARD' AND chat_jid = ?`, activeChat).Scan(&storedContent); err != nil {
+		t.Fatalf("query recovered vcard: %v", err)
+	}
+	if storedContent != "[Contact] Synthetic Contact | Tel: +1 555-010-0379" {
+		t.Fatalf("recovered vcard content = %q", storedContent)
+	}
+
+	var gotActive time.Time
+	if err := store.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, activeChat).Scan(&gotActive); err != nil {
+		t.Fatalf("query active chat: %v", err)
+	}
+	if !gotActive.Equal(recentTS) {
+		t.Fatalf("active chat last_message_time = %v, want preserved %v", gotActive, recentTS)
+	}
+
+	// Brand-new chat gets the maximum timestamp from the history sync page.
+	var gotFresh time.Time
+	if err := store.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, freshChat).Scan(&gotFresh); err != nil {
+		t.Fatalf("query fresh chat: %v", err)
+	}
+	if !gotFresh.Equal(time.Unix(int64(freshTS2), 0)) {
+		t.Fatalf("fresh chat last_message_time = %v, want %v", gotFresh, time.Unix(int64(freshTS2), 0))
+	}
+
+	// A genuinely newer message must still advance activeChat's last_message_time.
+	newerTS := time.Unix(1700006000, 0)
+	if err := store.StoreChat(activeChat, "Synthetic Active History Chat", newerTS); err != nil {
+		t.Fatalf("StoreChat newer live msg: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, activeChat).Scan(&gotActive); err != nil {
+		t.Fatalf("query active chat after newer msg: %v", err)
+	}
+	if !gotActive.Equal(newerTS) {
+		t.Fatalf("active chat last_message_time after newer msg = %v, want %v", gotActive, newerTS)
+	}
+}

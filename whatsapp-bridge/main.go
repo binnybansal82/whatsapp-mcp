@@ -113,7 +113,17 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 		`INSERT INTO chats (jid, name, last_message_time, locked) VALUES (?, ?, ?, 0)
 		 ON CONFLICT(jid) DO UPDATE SET
 		   name = excluded.name,
-		   last_message_time = excluded.last_message_time`,
+		   last_message_time = CASE
+		     WHEN chats.last_message_time IS NULL OR chats.last_message_time = '' THEN excluded.last_message_time
+		     WHEN excluded.last_message_time IS NULL OR excluded.last_message_time = '' THEN chats.last_message_time
+		     WHEN julianday(chats.last_message_time) IS NOT NULL AND julianday(excluded.last_message_time) IS NOT NULL THEN
+		       CASE
+		         WHEN julianday(excluded.last_message_time) > julianday(chats.last_message_time) THEN excluded.last_message_time
+		         ELSE chats.last_message_time
+		       END
+		     WHEN excluded.last_message_time > chats.last_message_time THEN excluded.last_message_time
+		     ELSE chats.last_message_time
+		   END`,
 		jid, name, lastMessageTime,
 	)
 	return err
@@ -1993,21 +2003,25 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		// Process messages
 		messages := conversation.Messages
 		if len(messages) > 0 {
-			// Update chat with latest message timestamp
-			latestMsg := messages[0]
-			if latestMsg == nil || latestMsg.Message == nil {
+			// Update chat with the latest message timestamp in this history page;
+			// StoreChat preserves any newer timestamp already recorded.
+			var maxTS uint64
+			for _, m := range messages {
+				if m == nil || m.Message == nil {
+					continue
+				}
+				if ts := m.Message.GetMessageTimestamp(); ts > maxTS {
+					maxTS = ts
+				}
+			}
+			if maxTS == 0 {
 				continue
 			}
 
-			// Get timestamp from message info
-			timestamp := time.Time{}
-			if ts := latestMsg.Message.GetMessageTimestamp(); ts != 0 {
-				timestamp = time.Unix(int64(ts), 0)
-			} else {
-				continue
+			timestamp := time.Unix(int64(maxTS), 0)
+			if err := messageStore.StoreChat(chatJID, name, timestamp); err != nil {
+				logger.Warnf("Failed to store chat: %v", err)
 			}
-
-			messageStore.StoreChat(chatJID, name, timestamp)
 
 			// Store messages
 			for _, msg := range messages {
