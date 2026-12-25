@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"mime/quotedprintable"
 	"net/http"
 	neturl "net/url"
 	"os"
@@ -563,6 +564,323 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	return "", "", "", nil, nil, nil, 0
 }
 
+// unwrapMessage unwraps FutureProofMessage containers (ephemeral, view-once,
+// document-with-caption) so inner payloads like ContactMessage are visible.
+func unwrapMessage(msg *waProto.Message) *waProto.Message {
+	curr := msg
+	for i := 0; i < 8 && curr != nil; i++ {
+		var next *waProto.Message
+		switch {
+		case curr.GetEphemeralMessage().GetMessage() != nil:
+			next = curr.GetEphemeralMessage().GetMessage()
+		case curr.GetViewOnceMessage().GetMessage() != nil:
+			next = curr.GetViewOnceMessage().GetMessage()
+		case curr.GetViewOnceMessageV2().GetMessage() != nil:
+			next = curr.GetViewOnceMessageV2().GetMessage()
+		case curr.GetViewOnceMessageV2Extension().GetMessage() != nil:
+			next = curr.GetViewOnceMessageV2Extension().GetMessage()
+		case curr.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			next = curr.GetDocumentWithCaptionMessage().GetMessage()
+		}
+		if next == nil || next == curr {
+			break
+		}
+		curr = next
+	}
+	return curr
+}
+
+type parsedVCard struct {
+	name   string
+	phones []string
+	emails []string
+	org    string
+}
+
+func unescapeVCardValue(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case 'n', 'N':
+				b.WriteByte(' ')
+				i++
+				continue
+			case ',', ';', '\\':
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func splitUnescapedSemicolons(s string) []string {
+	var parts []string
+	var cur strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			cur.WriteByte(s[i])
+			cur.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		if s[i] == ';' {
+			parts = append(parts, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(s[i])
+	}
+	parts = append(parts, cur.String())
+	return parts
+}
+
+func normalizePhoneKey(s string) string {
+	var b strings.Builder
+	for i, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		} else if r == '+' && b.Len() == 0 && i == 0 {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return strings.TrimSpace(s)
+	}
+	return b.String()
+}
+
+func isDigitsOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+func parseVCard(vcard string) parsedVCard {
+	var res parsedVCard
+	if strings.TrimSpace(vcard) == "" {
+		return res
+	}
+
+	// Normalize CRLF and CR to LF, then unfold folded continuation lines.
+	normalized := strings.ReplaceAll(vcard, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	rawLines := strings.Split(normalized, "\n")
+	lines := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		if len(lines) > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")) {
+			lines[len(lines)-1] += line[1:]
+			continue
+		}
+		lines = append(lines, line)
+	}
+
+	var fnName, nName string
+	seenPhones := make(map[string]bool)
+	seenEmails := make(map[string]bool)
+
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		colonIdx := strings.IndexByte(line, ':')
+		if colonIdx <= 0 {
+			continue
+		}
+		propSection := line[:colonIdx]
+		rawVal := strings.TrimSpace(line[colonIdx+1:])
+
+		propParts := strings.Split(propSection, ";")
+		propName := strings.TrimSpace(propParts[0])
+		if dotIdx := strings.LastIndexByte(propName, '.'); dotIdx >= 0 {
+			propName = propName[dotIdx+1:]
+		}
+		propName = strings.ToUpper(propName)
+
+		var waid string
+		isQP := false
+		for _, param := range propParts[1:] {
+			p := strings.TrimSpace(param)
+			upperP := strings.ToUpper(p)
+			if strings.HasPrefix(upperP, "WAID=") {
+				waid = strings.TrimSpace(p[5:])
+			}
+			if upperP == "QUOTED-PRINTABLE" || strings.HasPrefix(upperP, "ENCODING=QUOTED-PRINTABLE") {
+				isQP = true
+			}
+		}
+
+		if isQP && rawVal != "" {
+			var decoded bytes.Buffer
+			if _, err := decoded.ReadFrom(quotedprintable.NewReader(strings.NewReader(rawVal))); err == nil {
+				rawVal = strings.TrimSpace(decoded.String())
+			}
+		}
+
+		switch propName {
+		case "FN":
+			if fnName == "" {
+				fnName = unescapeVCardValue(rawVal)
+			}
+		case "N":
+			if nName == "" {
+				comps := splitUnescapedSemicolons(rawVal)
+				// vCard N order: Family;Given;Additional;Prefix;Suffix
+				order := []int{3, 1, 2, 0, 4}
+				var nameParts []string
+				for _, idx := range order {
+					if idx < len(comps) {
+						if v := unescapeVCardValue(comps[idx]); v != "" {
+							nameParts = append(nameParts, v)
+						}
+					}
+				}
+				nName = strings.Join(nameParts, " ")
+			}
+		case "TEL":
+			phone := rawVal
+			if len(phone) >= 4 && strings.EqualFold(phone[:4], "tel:") {
+				phone = strings.TrimSpace(phone[4:])
+			}
+			phone = unescapeVCardValue(phone)
+			if phone == "" && waid != "" {
+				if isDigitsOnly(waid) {
+					phone = "+" + waid
+				} else {
+					phone = waid
+				}
+			}
+			if phone != "" {
+				key := normalizePhoneKey(phone)
+				if !seenPhones[key] {
+					seenPhones[key] = true
+					res.phones = append(res.phones, phone)
+				}
+			}
+		case "EMAIL":
+			email := unescapeVCardValue(rawVal)
+			if email != "" {
+				key := strings.ToLower(email)
+				if !seenEmails[key] {
+					seenEmails[key] = true
+					res.emails = append(res.emails, email)
+				}
+			}
+		case "ORG":
+			if res.org == "" {
+				comps := splitUnescapedSemicolons(rawVal)
+				var orgParts []string
+				for _, c := range comps {
+					if v := unescapeVCardValue(c); v != "" {
+						orgParts = append(orgParts, v)
+					}
+				}
+				res.org = strings.Join(orgParts, ", ")
+			}
+		}
+	}
+
+	if fnName != "" {
+		res.name = fnName
+	} else {
+		res.name = nName
+	}
+	return res
+}
+
+func formatContactCard(cm *waProto.ContactMessage) string {
+	if cm == nil {
+		return ""
+	}
+	displayName := strings.TrimSpace(cm.GetDisplayName())
+	vcard := strings.TrimSpace(cm.GetVcard())
+	parsed := parseVCard(vcard)
+
+	name := displayName
+	if name == "" {
+		name = parsed.name
+	}
+
+	var parts []string
+	if name != "" {
+		parts = append(parts, name)
+	}
+	if len(parsed.phones) > 0 {
+		parts = append(parts, "Tel: "+strings.Join(parsed.phones, ", "))
+	}
+	if len(parsed.emails) > 0 {
+		parts = append(parts, "Email: "+strings.Join(parsed.emails, ", "))
+	}
+	if parsed.org != "" && parsed.org != name {
+		parts = append(parts, "Org: "+parsed.org)
+	}
+
+	if len(parts) > 0 {
+		return "[Contact] " + strings.Join(parts, " | ")
+	}
+	if vcard != "" {
+		if snippet := collapseWhitespace(vcard); snippet != "" {
+			return "[Contact] " + truncateRunes(snippet, 200)
+		}
+	}
+	return "[Contact]"
+}
+
+// extractContact returns a readable text form and media_type "vcard" for a
+// ContactMessage or ContactsArrayMessage (including wrapped ephemeral/view-once messages).
+func extractContact(msg *waProto.Message) (content string, mediaType string) {
+	inner := unwrapMessage(msg)
+	if inner == nil {
+		return "", ""
+	}
+	if cm := inner.GetContactMessage(); cm != nil {
+		return formatContactCard(cm), "vcard"
+	}
+	if arr := inner.GetContactsArrayMessage(); arr != nil {
+		var cards []string
+		for _, cm := range arr.GetContacts() {
+			if cm == nil {
+				continue
+			}
+			cards = append(cards, formatContactCard(cm))
+		}
+		if len(cards) > 0 {
+			return strings.Join(cards, "\n"), "vcard"
+		}
+		if dn := strings.TrimSpace(arr.GetDisplayName()); dn != "" {
+			return "[Contact] " + dn, "vcard"
+		}
+		return "[Contact]", "vcard"
+	}
+	return "", ""
+}
+
 // extractReaction returns a stored text form and media_type "reaction" for a
 // ReactionMessage. An empty emoji means the reaction was removed.
 func extractReaction(msg *waProto.Message) (content string, mediaType string) {
@@ -645,7 +963,10 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
 
-	// Reactions have no text or media of their own
+	// Contact cards and reactions have no text or downloadable media of their own
+	if content == "" && mediaType == "" {
+		content, mediaType = extractContact(msg.Message)
+	}
 	if content == "" && mediaType == "" {
 		content, mediaType = extractReaction(msg.Message)
 	}
@@ -1673,7 +1994,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				// Log the message content for debugging
 				logger.Debugf("History message text_len=%d media_type=%v", len(content), mediaType)
 
-				// Reactions have no text or media of their own
+				// Contact cards and reactions have no text or downloadable media of their own
+				if content == "" && mediaType == "" && msg.Message.Message != nil {
+					content, mediaType = extractContact(msg.Message.Message)
+				}
 				if content == "" && mediaType == "" && msg.Message.Message != nil {
 					content, mediaType = extractReaction(msg.Message.Message)
 				}

@@ -2,12 +2,17 @@ package main
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -211,5 +216,338 @@ func TestResolveLiveSender(t *testing.T) {
 	}
 	if got := resolveLiveSender(false, false, newsletterSender, types.JID{}, newsletterSender, "919611077833", lookup); got != "120363000000000099" {
 		t.Fatalf("newsletter sender: got %q, want %q", got, "120363000000000099")
+	}
+}
+
+func newTestMessageStore(t *testing.T, chatJID, chatName string) *MessageStore {
+	t.Helper()
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	_, err = db.Exec(`
+		CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TIMESTAMP, locked BOOLEAN DEFAULT 0);
+		CREATE TABLE messages (
+			id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TIMESTAMP,
+			is_from_me BOOLEAN, media_type TEXT, filename TEXT, url TEXT,
+			media_key BLOB, file_sha256 BLOB, file_enc_sha256 BLOB, file_length INTEGER,
+			PRIMARY KEY (id, chat_jid)
+		);
+	`)
+	if err != nil {
+		t.Fatalf("init schema: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO chats (jid, name, locked) VALUES (?, ?, 0)`, chatJID, chatName); err != nil {
+		t.Fatalf("seed chat: %v", err)
+	}
+	return &MessageStore{db: db}
+}
+
+func TestExtractContactSingleAndWrapped(t *testing.T) {
+	vcard := strings.Join([]string{
+		"BEGIN:VCARD",
+		"VERSION:3.0",
+		"N:Example;Alice;;;",
+		"FN:Alice Example",
+		"ORG:Example Labs;Platform;",
+		"item1.TEL;type=CELL;type=VOICE;waid=15550100101:+1 555-010-0101",
+		"TEL;type=WORK:+15550100101",
+		"TEL;VALUE=uri:tel:+1 555-010-0102",
+		"item2.EMAIL;type=INTERNET:alice@example.com",
+		"PHOTO;ENCODING=b;TYPE=JPEG:AAAA",
+		"END:VCARD",
+	}, "\r\n")
+
+	single := &waProto.Message{
+		ContactMessage: &waProto.ContactMessage{
+			DisplayName: proto.String("Alice Example"),
+			Vcard:       proto.String(vcard),
+		},
+	}
+
+	got, mt := extractContact(single)
+	want := "[Contact] Alice Example | Tel: +1 555-010-0101, +1 555-010-0102 | Email: alice@example.com | Org: Example Labs, Platform"
+	if got != want || mt != "vcard" {
+		t.Fatalf("single contact: got (%q, %q), want (%q, %q)", got, mt, want, "vcard")
+	}
+
+	// Ephemeral wrapper around ContactMessage
+	ephemeral := &waProto.Message{
+		EphemeralMessage: &waProto.FutureProofMessage{
+			Message: single,
+		},
+	}
+	got, mt = extractContact(ephemeral)
+	if got != want || mt != "vcard" {
+		t.Fatalf("ephemeral contact: got (%q, %q), want (%q, %q)", got, mt, want, "vcard")
+	}
+
+	// ViewOnceV2 wrapper around ContactMessage with N fallback and waid-only TEL
+	viewOnce := &waProto.Message{
+		ViewOnceMessageV2: &waProto.FutureProofMessage{
+			Message: &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{
+					Vcard: proto.String("BEGIN:VCARD\nVERSION:3.0\nN:Sample;Bob;;;\nTEL;waid=15550100103:\nEND:VCARD"),
+				},
+			},
+		},
+	}
+	got, mt = extractContact(viewOnce)
+	wantViewOnce := "[Contact] Bob Sample | Tel: +15550100103"
+	if got != wantViewOnce || mt != "vcard" {
+		t.Fatalf("viewOnce contact: got (%q, %q), want (%q, %q)", got, mt, wantViewOnce, "vcard")
+	}
+
+	// Non-contact message returns empty
+	if c, m := extractContact(&waProto.Message{Conversation: proto.String("hello")}); c != "" || m != "" {
+		t.Fatalf("non-contact: got (%q, %q), want empty", c, m)
+	}
+}
+
+func TestExtractContactsArrayMessage(t *testing.T) {
+	arr := &waProto.Message{
+		ContactsArrayMessage: &waProto.ContactsArrayMessage{
+			DisplayName: proto.String("Alice Example and 1 other contact"),
+			Contacts: []*waProto.ContactMessage{
+				{
+					DisplayName: proto.String("Alice Example"),
+					Vcard:       proto.String("BEGIN:VCARD\nVERSION:3.0\nFN:Alice Example\nTEL:+1 555-010-0101\nEND:VCARD"),
+				},
+				nil,
+				{
+					DisplayName: proto.String("Bob Sample"),
+					Vcard:       proto.String("BEGIN:VCARD\nVERSION:3.0\nFN:Bob Sample\nTEL:+1 555-010-0102\nEND:VCARD"),
+				},
+			},
+		},
+	}
+
+	got, mt := extractContact(arr)
+	want := "[Contact] Alice Example | Tel: +1 555-010-0101\n[Contact] Bob Sample | Tel: +1 555-010-0102"
+	if got != want || mt != "vcard" {
+		t.Fatalf("contacts array: got (%q, %q), want (%q, %q)", got, mt, want, "vcard")
+	}
+
+	// Empty contacts slice falls back to array DisplayName
+	emptyArr := &waProto.Message{
+		ContactsArrayMessage: &waProto.ContactsArrayMessage{
+			DisplayName: proto.String("2 shared contacts"),
+		},
+	}
+	got, mt = extractContact(emptyArr)
+	if got != "[Contact] 2 shared contacts" || mt != "vcard" {
+		t.Fatalf("empty array with displayName: got (%q, %q)", got, mt)
+	}
+}
+
+func TestExtractContactMissingAndMalformedVCards(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  *waProto.Message
+		want string
+	}{
+		{
+			name: "missing vcard with display name",
+			msg: &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{
+					DisplayName: proto.String("Carol Test"),
+				},
+			},
+			want: "[Contact] Carol Test",
+		},
+		{
+			name: "malformed vcard with display name",
+			msg: &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{
+					DisplayName: proto.String("Carol Test"),
+					Vcard:       proto.String("not a valid vcard payload"),
+				},
+			},
+			want: "[Contact] Carol Test",
+		},
+		{
+			name: "malformed vcard without display name",
+			msg: &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{
+					Vcard: proto.String("broken\n  vcard   text"),
+				},
+			},
+			want: "[Contact] broken vcard text",
+		},
+		{
+			name: "completely empty contact message",
+			msg: &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{},
+			},
+			want: "[Contact]",
+		},
+		{
+			name: "folded vcard line",
+			msg: &waProto.Message{
+				ContactMessage: &waProto.ContactMessage{
+					Vcard: proto.String("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Dana\r\n  Folded\r\nTEL:+1 555-010-0104\r\nEND:VCARD"),
+				},
+			},
+			want: "[Contact] Dana Folded | Tel: +1 555-010-0104",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, mt := extractContact(tc.msg)
+			if got != tc.want || mt != "vcard" {
+				t.Fatalf("got (%q, %q), want (%q, %q)", got, mt, tc.want, "vcard")
+			}
+		})
+	}
+}
+
+func TestHandleMessageAndHistorySyncStoreContacts(t *testing.T) {
+	chatJID := "15550100199@s.whatsapp.net"
+	store := newTestMessageStore(t, chatJID, "Synthetic Contact")
+	tsLive := time.Unix(1700000100, 0).UTC()
+	tsHist := uint64(1700000200)
+
+	// 1. Live single ContactMessage
+	liveSingle := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     types.NewJID("15550100199", types.DefaultUserServer),
+				Sender:   types.NewJID("15550100199", types.DefaultUserServer),
+				IsFromMe: false,
+			},
+			ID:        "LIVE_VCARD_1",
+			Timestamp: tsLive,
+		},
+		Message: &waProto.Message{
+			ContactMessage: &waProto.ContactMessage{
+				DisplayName: proto.String("Alice Example"),
+				Vcard:       proto.String("BEGIN:VCARD\nVERSION:3.0\nFN:Alice Example\nTEL;waid=15550100101:+1 555-010-0101\nEND:VCARD"),
+			},
+		},
+	}
+	handleMessage(nil, store, liveSingle, waLog.Noop)
+
+	// 2. Live wrapped ContactsArrayMessage
+	liveArray := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     types.NewJID("15550100199", types.DefaultUserServer),
+				Sender:   types.NewJID("15550100199", types.DefaultUserServer),
+				IsFromMe: false,
+			},
+			ID:        "LIVE_VCARD_ARR_1",
+			Timestamp: tsLive.Add(time.Second),
+		},
+		Message: &waProto.Message{
+			EphemeralMessage: &waProto.FutureProofMessage{
+				Message: &waProto.Message{
+					ContactsArrayMessage: &waProto.ContactsArrayMessage{
+						Contacts: []*waProto.ContactMessage{
+							{
+								DisplayName: proto.String("Bob Sample"),
+								Vcard:       proto.String("BEGIN:VCARD\nVERSION:3.0\nFN:Bob Sample\nTEL:+1 555-010-0102\nEND:VCARD"),
+							},
+							{
+								DisplayName: proto.String("Carol Test"),
+								Vcard:       proto.String("BEGIN:VCARD\nVERSION:3.0\nFN:Carol Test\nTEL:+1 555-010-0103\nEND:VCARD"),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	handleMessage(nil, store, liveArray, waLog.Noop)
+
+	// 3. History sync ContactMessage + ContactsArrayMessage
+	histEvt := &events.HistorySync{
+		Data: &waHistorySync.HistorySync{
+			Conversations: []*waHistorySync.Conversation{
+				{
+					ID: proto.String(chatJID),
+					Messages: []*waHistorySync.HistorySyncMsg{
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waProto.MessageKey{
+									RemoteJID: proto.String(chatJID),
+									ID:        proto.String("HIST_VCARD_1"),
+									FromMe:    proto.Bool(false),
+								},
+								MessageTimestamp: proto.Uint64(tsHist),
+								Message: &waProto.Message{
+									ContactMessage: &waProto.ContactMessage{
+										DisplayName: proto.String("Dana History"),
+										Vcard:       proto.String("BEGIN:VCARD\nVERSION:3.0\nFN:Dana History\nTEL:+1 555-010-0104\nEND:VCARD"),
+									},
+								},
+							},
+						},
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waProto.MessageKey{
+									RemoteJID: proto.String(chatJID),
+									ID:        proto.String("HIST_VCARD_ARR_1"),
+									FromMe:    proto.Bool(false),
+								},
+								MessageTimestamp: proto.Uint64(tsHist + 1),
+								Message: &waProto.Message{
+									ContactsArrayMessage: &waProto.ContactsArrayMessage{
+										Contacts: []*waProto.ContactMessage{
+											{
+												DisplayName: proto.String("Eve One"),
+												Vcard:       proto.String("BEGIN:VCARD\nVERSION:3.0\nFN:Eve One\nTEL:+1 555-010-0105\nEND:VCARD"),
+											},
+											{
+												DisplayName: proto.String("Frank Two"),
+												Vcard:       proto.String("BEGIN:VCARD\nVERSION:3.0\nFN:Frank Two\nTEL:+1 555-010-0106\nEND:VCARD"),
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	handleHistorySync(nil, store, histEvt, waLog.Noop)
+
+	wantRows := map[string]struct {
+		content   string
+		mediaType string
+	}{
+		"LIVE_VCARD_1": {
+			content:   "[Contact] Alice Example | Tel: +1 555-010-0101",
+			mediaType: "vcard",
+		},
+		"LIVE_VCARD_ARR_1": {
+			content:   "[Contact] Bob Sample | Tel: +1 555-010-0102\n[Contact] Carol Test | Tel: +1 555-010-0103",
+			mediaType: "vcard",
+		},
+		"HIST_VCARD_1": {
+			content:   "[Contact] Dana History | Tel: +1 555-010-0104",
+			mediaType: "vcard",
+		},
+		"HIST_VCARD_ARR_1": {
+			content:   "[Contact] Eve One | Tel: +1 555-010-0105\n[Contact] Frank Two | Tel: +1 555-010-0106",
+			mediaType: "vcard",
+		},
+	}
+
+	for id, want := range wantRows {
+		var content, mediaType string
+		if err := store.db.QueryRow(
+			"SELECT content, media_type FROM messages WHERE id = ? AND chat_jid = ?",
+			id, chatJID,
+		).Scan(&content, &mediaType); err != nil {
+			t.Fatalf("query %s: %v", id, err)
+		}
+		if content != want.content || mediaType != want.mediaType {
+			t.Fatalf("%s: got (%q, %q), want (%q, %q)", id, content, mediaType, want.content, want.mediaType)
+		}
 	}
 }
