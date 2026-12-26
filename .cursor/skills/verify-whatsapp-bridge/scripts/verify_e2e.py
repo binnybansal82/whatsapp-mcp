@@ -2,16 +2,15 @@
 """End-to-end verification suite for whatsapp-bridge and whatsapp-mcp-server.
 
 Drives the real running whatsapp-bridge binary on an ephemeral loopback port,
-exercises SQLite WAL concurrency and busy retry, verifies token auth, storage,
-vCard backfill, cached media download, and locked-chat exclusion, and writes
-native unittest text + JUnit XML reports. Fails closed on any failure, error,
-or skipped test.
+exercises SQLite WAL concurrency, verifies token auth, storage, vCard backfill,
+cached media download, and locked-chat exclusion, and writes native unittest
+text + JUnit XML reports. Fails closed on any failure, error, skip, expected
+failure, unexpected success, or missing required test.
 """
 
 from __future__ import annotations
 
 import datetime as dt
-import importlib.util
 import io
 import json
 import os
@@ -20,53 +19,48 @@ import sqlite3
 import sys
 import threading
 import time
-import types
 import unittest
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
 
-def _install_requests_shim_if_missing() -> None:
-    """Allow importing whatsapp-mcp-server/whatsapp.py when requests is absent."""
-    if importlib.util.find_spec("requests") is not None:
-        return
+REQUIRED_E2E_TESTS = frozenset({
+    "test_01_status_endpoint_and_commit",
+    "test_02_token_auth_boundary",
+    "test_03_sqlite_wal_pragmas_and_concurrency",
+    "test_04_storage_and_read_paths_bridge_and_mcp",
+    "test_05_locked_chat_exclusion",
+})
 
-    shim = types.ModuleType("requests")
+REQUIRED_GO_TESTS = frozenset({
+    "TestNewMessageStoreEnablesWALAndBusyTimeout",
+    "TestConcurrentReadTransactionDoesNotBlockWrites",
+    "TestRetrySQLiteBusy",
+    "TestStoreMessageRetriesRealSQLiteBusy",
+    "TestHandleMessageAndHistorySyncStoreContacts",
+    "TestStoreMessageVCardUpgradeAndProtection",
+    "TestBackfillVCardRefusesLockedChat",
+    "TestBackfillVCardAuthAndValidation",
+    "TestStartRESTServerEphemeralPortAndOfflineStatus",
+    "TestOfflineNilClientGuardsDoNotPanic",
+})
 
-    class RequestException(Exception):
-        pass
 
-    class Response:
-        def __init__(self, status_code: int, body: bytes) -> None:
-            self.status_code = status_code
-            self.text = body.decode("utf-8", errors="replace")
-            self._body = body
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError(f"Refusing redirect from {req.full_url} to {newurl} (HTTP {code})")
 
-        def json(self):
-            return json.loads(self.text)
 
-    def post(url: str, json_body=None, headers=None, timeout=10, **kwargs):
-        payload = kwargs.get("json", json_body)
-        data = json.dumps(payload).encode("utf-8") if payload is not None else b""
-        hdrs = {"Content-Type": "application/json"}
-        if headers:
-            hdrs.update(headers)
-        req = urllib.request.Request(url, data=data, headers=hdrs, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return Response(resp.status, resp.read())
-        except urllib.error.HTTPError as exc:
-            return Response(exc.code, exc.read())
-        except OSError as exc:
-            raise RequestException(str(exc)) from exc
-
-    shim.RequestException = RequestException
-    shim.post = post
-    sys.modules["requests"] = shim
+_NO_PROXY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 def _http_request(method: str, url: str, body=None, headers=None, timeout: float = 10.0):
+    if not url.startswith("http://127.0.0.1:"):
+        raise RuntimeError(f"Refusing non-loopback request URL: {url}")
     data = json.dumps(body).encode("utf-8") if body is not None else None
     hdrs = {}
     if data is not None:
@@ -75,7 +69,7 @@ def _http_request(method: str, url: str, body=None, headers=None, timeout: float
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, dict(resp.headers), resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers), exc.read().decode("utf-8", errors="replace")
@@ -135,7 +129,7 @@ def _assert_isolation() -> dict[str, str]:
     }
 
 
-ENV = {}
+ENV: dict[str, str] = {}
 WA_MOD = None
 
 
@@ -286,6 +280,7 @@ class BridgeVerificationTests(unittest.TestCase):
         now_str = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(sep=" ")
 
         def writer(idx: int) -> None:
+            c = None
             try:
                 c = sqlite3.connect(ENV["db_path"], timeout=15.0)
                 c.execute("PRAGMA busy_timeout=15000")
@@ -295,9 +290,11 @@ class BridgeVerificationTests(unittest.TestCase):
                         (f"wal-{idx}-{n}", self.seed["bob_jid"], "15550100202", f"wal-msg-{idx}-{n}", now_str),
                     )
                     c.commit()
-                c.close()
             except Exception as exc:
                 errors.append(exc)
+            finally:
+                if c is not None:
+                    c.close()
 
         def mcp_reader() -> None:
             try:
@@ -317,6 +314,13 @@ class BridgeVerificationTests(unittest.TestCase):
                         headers={"X-Bridge-Token": ENV["token"]},
                     )
                     self.assertEqual(code, 200, raw)
+                    body = json.loads(raw)
+                    self.assertTrue(body.get("ok"), raw)
+                    results = body.get("results", [])
+                    self.assertEqual(len(results), 1, raw)
+                    self.assertEqual(results[0].get("status"), "already_stored", raw)
+                    self.assertTrue(results[0].get("stored"), raw)
+                    self.assertIn("[Contact] Alice Example", results[0].get("content", ""))
             except Exception as exc:
                 errors.append(exc)
 
@@ -333,46 +337,19 @@ class BridgeVerificationTests(unittest.TestCase):
             self.assertFalse(t.is_alive(), "concurrent WAL worker timed out")
         self.assertEqual(errors, [], f"WAL concurrency errors: {errors}")
 
-        # Deterministic busy-lock contention: second writer succeeds once lock releases.
-        lock_acquired = threading.Event()
-        writer_started = threading.Event()
-        busy_errors: list[Exception] = []
-
-        def holder() -> None:
-            c = sqlite3.connect(ENV["db_path"], isolation_level=None, timeout=15.0)
-            try:
-                c.execute("BEGIN IMMEDIATE")
-                lock_acquired.set()
-                writer_started.wait(timeout=5.0)
-                time.sleep(0.15)
-                c.execute("COMMIT")
-            except Exception as exc:
-                busy_errors.append(exc)
-            finally:
-                c.close()
-
-        def contended_writer() -> None:
-            lock_acquired.wait(timeout=5.0)
-            writer_started.set()
-            c = sqlite3.connect(ENV["db_path"], timeout=15.0)
-            try:
-                c.execute("PRAGMA busy_timeout=15000")
-                c.execute(
-                    "INSERT OR REPLACE INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) VALUES (?, ?, ?, ?, ?, 0)",
-                    ("wal-contended", self.seed["bob_jid"], "15550100202", "contended-ok", now_str),
-                )
-                c.commit()
-            except Exception as exc:
-                busy_errors.append(exc)
-            finally:
-                c.close()
-
-        th, tw = threading.Thread(target=holder), threading.Thread(target=contended_writer)
-        th.start()
-        tw.start()
-        th.join(timeout=10.0)
-        tw.join(timeout=10.0)
-        self.assertEqual(busy_errors, [], f"busy retry contention errors: {busy_errors}")
+        # Independently verify all 20 synthetic concurrent writes became visible.
+        check_conn = sqlite3.connect(ENV["db_path"], timeout=15.0)
+        try:
+            rows = dict(
+                check_conn.execute(
+                    "SELECT id, content FROM messages WHERE chat_jid = ? AND id LIKE 'wal-%'",
+                    (self.seed["bob_jid"],),
+                ).fetchall()
+            )
+        finally:
+            check_conn.close()
+        expected = {f"wal-{idx}-{n}": f"wal-msg-{idx}-{n}" for idx in range(2) for n in range(10)}
+        self.assertEqual(rows, expected)
 
     def test_04_storage_and_read_paths_bridge_and_mcp(self) -> None:
         # Bridge /api/backfill-vcard reads stored vCard from messages.db.
@@ -513,6 +490,14 @@ class JUnitTestResult(unittest.TextTestResult):
         super().addSkip(test, reason)
         self._rec(test, "skipped", reason)
 
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        self._rec(test, "failure", "expectedFailure disallowed: " + self._exc_info_to_string(err, test))
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self._rec(test, "failure", "unexpectedSuccess disallowed")
+
 
 def _write_junit(path: pathlib.Path, suite_name: str, records: list[dict]) -> None:
     failures = sum(1 for r in records if r["status"] == "failure")
@@ -541,6 +526,7 @@ def _convert_go_json_to_junit(json_path: str, txt_out: str, xml_out: str) -> int
     records: list[dict] = []
     outputs: dict[str, list[str]] = {}
     all_lines: list[str] = []
+    passed_top_level: set[str] = set()
     for raw in pathlib.Path(json_path).read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
@@ -561,12 +547,17 @@ def _convert_go_json_to_junit(json_path: str, txt_out: str, xml_out: str) -> int
                     "detail": "".join(outputs.get(test, [])),
                 }
             )
+            if action == "pass" and "/" not in test:
+                passed_top_level.add(test)
     pathlib.Path(txt_out).write_text("".join(all_lines), encoding="utf-8")
     _write_junit(pathlib.Path(xml_out), "whatsapp-bridge-go-wal", records)
-    passed = sum(1 for r in records if r["status"] == "pass")
-    failed = sum(1 for r in records if r["status"] != "pass")
-    if passed == 0 or failed > 0:
-        print(f"FAIL-CLOSED Go WAL suite: passed={passed} non_pass={failed}", file=sys.stderr)
+    non_pass = sum(1 for r in records if r["status"] != "pass")
+    missing = sorted(REQUIRED_GO_TESTS - passed_top_level)
+    if non_pass > 0 or missing:
+        print(
+            f"FAIL-CLOSED Go suite: passed_top_level={len(passed_top_level)} non_pass={non_pass} missing={missing}",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
@@ -577,7 +568,6 @@ def main() -> int:
 
     global ENV, WA_MOD
     ENV = _assert_isolation()
-    _install_requests_shim_if_missing()
     sys.path.insert(0, os.path.join(ENV["repo_root"], "whatsapp-mcp-server"))
     import whatsapp as wa_mod
 
@@ -596,11 +586,21 @@ def main() -> int:
     (evidence / "e2e-unittest.txt").write_text(report_text, encoding="utf-8")
     _write_junit(evidence / "e2e-junit.xml", "whatsapp-bridge-e2e", result.records)
 
-    # Fail closed: require testsRun > 0, 0 failures, 0 errors, 0 skipped.
-    if result.testsRun == 0 or result.failures or result.errors or result.skipped:
+    passed_methods = {r["id"].rsplit(".", 1)[-1] for r in result.records if r["status"] == "pass"}
+    missing = sorted(REQUIRED_E2E_TESTS - passed_methods)
+    if (
+        result.testsRun != len(REQUIRED_E2E_TESTS)
+        or result.failures
+        or result.errors
+        or result.skipped
+        or result.expectedFailures
+        or result.unexpectedSuccesses
+        or missing
+    ):
         print(
             f"FAIL-CLOSED E2E suite: run={result.testsRun} failures={len(result.failures)} "
-            f"errors={len(result.errors)} skipped={len(result.skipped)}",
+            f"errors={len(result.errors)} skipped={len(result.skipped)} "
+            f"xfail={len(result.expectedFailures)} xpass={len(result.unexpectedSuccesses)} missing={missing}",
             file=sys.stderr,
         )
         return 1

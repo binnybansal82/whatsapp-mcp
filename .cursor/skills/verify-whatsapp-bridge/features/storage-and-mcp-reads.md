@@ -20,7 +20,7 @@ Preconditions: Isolated offline bridge running on `127.0.0.1:<port>` with synthe
 
 - **Read chats and messages via MCP**: Call `whatsapp.list_chats()`, `whatsapp.get_chat()`, `whatsapp.list_messages(query=...)`, `whatsapp.get_message_context()`, `whatsapp.get_last_interaction()`, and `whatsapp.get_chats_with_context(only_incoming=True)` -> expected synthetic chats, messages, and context windows are returned.
 - **Read contacts via MCP**: Call `whatsapp.search_contacts()`, `whatsapp.get_direct_chat_by_contact()`, and `whatsapp.get_contact_chats()` -> synthetic direct contact is returned and `@g.us` group is excluded from `search_contacts`.
-- **Read stored vCard via bridge and MCP**: `POST /api/backfill-vcard` targeting the seeded vCard message ID -> HTTP `200`, `results[0].status == "already_stored"`, `results[0].stored == true`, `results[0].media_type == "vcard"`, `results[0].content` contains `[Contact]`. Also confirm `whatsapp.list_messages(query="[Contact]")` includes the vCard text.
+- **Read stored vCard via bridge and MCP**: `POST /api/backfill-vcard` targeting the seeded vCard message ID -> HTTP `200`, `results[0].status == "already_stored"`, `results[0].stored == true`, `results[0].media_type == "vcard"`, `results[0].content` contains `[Contact]`. Also confirm `whatsapp.list_messages(query="[Contact]")` includes the vCard text, and run the required Go contact/vCard storage tests (`TestHandleMessageAndHistorySyncStoreContacts`, `TestStoreMessageVCardUpgradeAndProtection`) to prove production contact-card ingestion and upgrade paths.
 - **Read cached media via bridge**: `POST /api/download` targeting the seeded cached media message -> HTTP `200`, `success: true`, and `path` resolves inside `$WHATSAPP_STORE_DIR`.
 
 ## Gotchas

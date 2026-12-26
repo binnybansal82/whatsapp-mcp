@@ -1380,7 +1380,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		MediaType:     waMediaType,
 	}
 
-	if client == nil || !client.IsConnected() {
+	if client == nil {
 		return false, "", "", "", fmt.Errorf("not connected to WhatsApp")
 	}
 

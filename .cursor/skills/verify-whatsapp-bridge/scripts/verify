@@ -1,23 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Never route isolated loopback traffic through inherited proxy settings.
+unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
 
-# Pick a Python 3 interpreter (prefer 3.12/3.11 if present, else python3).
+if ! command -v go >/dev/null 2>&1; then
+  echo "ERROR: go is required for verification" >&2
+  exit 1
+fi
+
+# Pick a Python 3 interpreter that has the real 'requests' dependency installed.
 PYTHON_BIN=""
-for candidate in python3.12 python3.11 python3; do
-  if command -v "$candidate" >/dev/null 2>&1; then
-    PYTHON_BIN="$(command -v "$candidate")"
+CANDIDATES=()
+if [ -n "${WHATSAPP_VERIFY_PYTHON:-}" ]; then
+  CANDIDATES+=("$WHATSAPP_VERIFY_PYTHON")
+fi
+if [ -x "$REPO_ROOT/whatsapp-mcp-server/.venv/bin/python" ]; then
+  CANDIDATES+=("$REPO_ROOT/whatsapp-mcp-server/.venv/bin/python")
+fi
+for name in python3.12 python3.11 python3; do
+  if p="$(command -v "$name" 2>/dev/null)"; then
+    CANDIDATES+=("$p")
+  fi
+done
+
+for cand in "${CANDIDATES[@]}"; do
+  if [ -x "$cand" ] && "$cand" -c "import requests" >/dev/null 2>&1; then
+    PYTHON_BIN="$cand"
     break
   fi
 done
 if [ -z "$PYTHON_BIN" ]; then
-  echo "ERROR: python3 is required for verification" >&2
-  exit 1
-fi
-if ! command -v go >/dev/null 2>&1; then
-  echo "ERROR: go is required for verification" >&2
+  echo "ERROR: Python 'requests' package is required to import whatsapp-mcp-server/whatsapp.py." >&2
+  echo "Install it in a local venv (python3 -m venv whatsapp-mcp-server/.venv && whatsapp-mcp-server/.venv/bin/pip install requests) or set WHATSAPP_VERIFY_PYTHON." >&2
   exit 1
 fi
 
@@ -45,6 +63,8 @@ EXIT_STATUS=0
 cleanup() {
   local rc=$?
   if [ -n "$BRIDGE_PID" ]; then
+    local needed_kill=0
+    local exited_early=0
     if kill -0 "$BRIDGE_PID" 2>/dev/null; then
       kill -TERM "$BRIDGE_PID" 2>/dev/null || true
       local waited=0
@@ -53,13 +73,26 @@ cleanup() {
         waited=$((waited + 1))
       done
       if kill -0 "$BRIDGE_PID" 2>/dev/null; then
+        needed_kill=1
         kill -KILL "$BRIDGE_PID" 2>/dev/null || true
         sleep 0.1
       fi
+    else
+      exited_early=1
     fi
-    wait "$BRIDGE_PID" 2>/dev/null || true
+    local wait_rc=0
+    wait "$BRIDGE_PID" 2>/dev/null || wait_rc=$?
     if kill -0 "$BRIDGE_PID" 2>/dev/null; then
       echo "ERROR: failed to stop bridge PID $BRIDGE_PID" >&2
+      rc=1
+    elif [ "$rc" -eq 0 ] && [ "$exited_early" -eq 1 ]; then
+      echo "ERROR: whatsapp-bridge PID $BRIDGE_PID exited unexpectedly before cleanup (exit=$wait_rc)" >&2
+      rc=1
+    elif [ "$rc" -eq 0 ] && [ "$needed_kill" -eq 1 ]; then
+      echo "ERROR: whatsapp-bridge PID $BRIDGE_PID did not exit on SIGTERM and required SIGKILL" >&2
+      rc=1
+    elif [ "$rc" -eq 0 ] && [ "$wait_rc" -ne 0 ]; then
+      echo "ERROR: whatsapp-bridge PID $BRIDGE_PID exited with non-zero status $wait_rc" >&2
       rc=1
     fi
   fi
@@ -145,14 +178,13 @@ WHATSAPP_BRIDGE_ENV="$SYNTHETIC_BRIDGE_ENV" \
 BRIDGE_TOKEN="$SYNTHETIC_TOKEN" \
 "$PYTHON_BIN" "$SCRIPT_DIR/verify_e2e.py" || EXIT_STATUS=$?
 
-# 5. Run Go WAL/busy-retry/server race verification and write native text + JUnit XML reports.
+# 5. Run Go WAL/busy-retry/contact-storage/server race verification and write native reports.
 GO_JSON="$SCRATCH/go-wal.json"
 GO_RC=0
+GO_TEST_PATTERN='^(TestNewMessageStoreEnablesWALAndBusyTimeout|TestConcurrentReadTransactionDoesNotBlockWrites|TestRetrySQLiteBusy|TestStoreMessageRetriesRealSQLiteBusy|TestHandleMessageAndHistorySyncStoreContacts|TestStoreMessageVCardUpgradeAndProtection|TestBackfillVCardRefusesLockedChat|TestBackfillVCardAuthAndValidation|TestStartRESTServerEphemeralPortAndOfflineStatus|TestOfflineNilClientGuardsDoNotPanic)$'
 (
   cd "$REPO_ROOT/whatsapp-bridge"
-  CGO_ENABLED=1 go test -count=1 -race -json \
-    -run '^(TestNewMessageStoreEnablesWALAndBusyTimeout|TestConcurrentReadTransactionDoesNotBlockWrites|TestRetrySQLiteBusy|TestStartRESTServerEphemeralPortAndOfflineStatus|TestOfflineNilClientGuardsDoNotPanic)$' \
-    ./...
+  CGO_ENABLED=1 go test -count=1 -race -json -run "$GO_TEST_PATTERN" ./...
 ) > "$GO_JSON" || GO_RC=$?
 
 "$PYTHON_BIN" "$SCRIPT_DIR/verify_e2e.py" --go-json-to-junit "$GO_JSON" "$EVIDENCE_DIR/go-wal-test.txt" "$EVIDENCE_DIR/go-wal-junit.xml" || GO_RC=1

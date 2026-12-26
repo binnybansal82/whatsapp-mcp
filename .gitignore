@@ -17,3 +17,4 @@ whatsapp-client*
 *.bak*
 .claude/settings.local.json
 .verify-evidence/
+.venv/

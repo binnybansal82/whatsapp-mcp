@@ -17,8 +17,8 @@ The bridge initializes `messages.db` in SQLite WAL mode with a 15-second busy ti
 Preconditions: Isolated offline bridge running on `127.0.0.1:<port>` with its freshly initialized `$WHATSAPP_STORE_DIR/messages.db`.
 
 - **Inspect WAL pragmas and schema**: Open `$WHATSAPP_STORE_DIR/messages.db` from a separate SQLite connection and query `PRAGMA journal_mode` and `PRAGMA table_info(chats)` -> `journal_mode` is `wal`, `chats` has `jid`, `name`, `last_message_time`, `locked`.
-- **Drive concurrent reads and writes**: Spawn parallel threads that write synthetic messages to `messages.db` (with `busy_timeout`), read via `whatsapp.list_chats()` / `whatsapp.list_messages()`, and issue `POST /api/backfill-vcard` to the running bridge -> all threads complete with zero errors and all written rows are visible.
-- **Verify Go busy retry and WAL concurrency**: Run `go test -count=1 -race -v -run 'Test(SQLite|RetrySQLiteBusy|NewMessageStore)'` in `whatsapp-bridge` -> tests confirm `retrySQLiteBusy` retries transient `SQLITE_BUSY` locks and succeeds once released.
+- **Drive concurrent reads and writes**: Spawn parallel threads that write 20 synthetic `wal-*` messages to `messages.db` (with `busy_timeout`), read via `whatsapp.list_chats()`, and issue `POST /api/backfill-vcard` to the running bridge asserting full `already_stored` JSON responses -> all threads complete with zero errors and an independent SQLite query confirms all 20 `wal-*` rows are present.
+- **Verify Go busy retry and WAL concurrency**: Run `go test -count=1 -race` over `TestNewMessageStoreEnablesWALAndBusyTimeout`, `TestConcurrentReadTransactionDoesNotBlockWrites`, `TestRetrySQLiteBusy`, and `TestStoreMessageRetriesRealSQLiteBusy` in `whatsapp-bridge` -> confirms WAL/busy-timeout initialization, non-blocking concurrent reads, and that production `StoreMessage` retries real `SQLITE_BUSY` write-lock contention and durably commits once released.
 
 ## Gotchas
 

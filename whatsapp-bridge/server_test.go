@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -124,5 +126,93 @@ func TestOfflineNilClientGuardsDoNotPanic(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("/api/download code = %d, want 500", rec.Code)
+	}
+}
+
+func TestStoreMessageRetriesRealSQLiteBusy(t *testing.T) {
+	origStoreDir := storeDir
+	dir := t.TempDir()
+	storeDir = dir
+	t.Cleanup(func() { storeDir = origStoreDir })
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	chatJID := "15550100555@s.whatsapp.net"
+	ts := time.Unix(1700000100, 0).UTC()
+	if err := store.StoreChat(chatJID, "Busy Retry Contact", ts); err != nil {
+		t.Fatalf("StoreChat: %v", err)
+	}
+
+	// Use a short test-only busy_timeout on store.db so a competing BEGIN IMMEDIATE
+	// forces SQLite to return real SQLITE_BUSY to StoreMessage -> retrySQLiteBusy.
+	if _, err := store.db.Exec("PRAGMA busy_timeout=5"); err != nil {
+		t.Fatalf("set short busy_timeout: %v", err)
+	}
+
+	dbPath := filepath.Join(dir, "messages.db")
+	holder, err := sql.Open("sqlite3", "file:"+dbPath+"?_busy_timeout=15000")
+	if err != nil {
+		t.Fatalf("open holder: %v", err)
+	}
+	defer holder.Close()
+	holder.SetMaxOpenConns(1)
+
+	holderConn, err := holder.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("holder.Conn: %v", err)
+	}
+	defer holderConn.Close()
+
+	if _, err := holderConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("holder BEGIN IMMEDIATE: %v", err)
+	}
+
+	// Confirm the write lock is genuinely active using a 0ms-timeout probe.
+	probe, err := sql.Open("sqlite3", "file:"+dbPath+"?_busy_timeout=0")
+	if err != nil {
+		t.Fatalf("open probe: %v", err)
+	}
+	defer probe.Close()
+	if _, probeErr := probe.Exec("BEGIN IMMEDIATE"); !isSQLiteBusyError(probeErr) {
+		t.Fatalf("expected SQLITE_BUSY from probe while holder holds lock, got %v", probeErr)
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- store.StoreMessage("m-busy-retry", chatJID, "15550100555", "retried-after-busy", ts, false, "", "", "", nil, nil, nil, 0)
+	}()
+
+	// Hold the lock longer than store.db's 5ms busy_timeout so StoreMessage must hit
+	// SQLITE_BUSY at least once and succeed via retrySQLiteBusy backoff.
+	time.Sleep(50 * time.Millisecond)
+	if _, err := holderConn.ExecContext(context.Background(), "COMMIT"); err != nil {
+		t.Fatalf("holder COMMIT: %v", err)
+	}
+
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("StoreMessage under real SQLITE_BUSY failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StoreMessage to retry after lock release")
+	}
+
+	// Independently verify the committed row from a fresh connection.
+	reader, err := sql.Open("sqlite3", "file:"+dbPath+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatalf("open reader: %v", err)
+	}
+	defer reader.Close()
+	var got string
+	if err := reader.QueryRow("SELECT content FROM messages WHERE id = ? AND chat_jid = ?", "m-busy-retry", chatJID).Scan(&got); err != nil {
+		t.Fatalf("read back retried row: %v", err)
+	}
+	if got != "retried-after-busy" {
+		t.Fatalf("content = %q, want %q", got, "retried-after-busy")
 	}
 }

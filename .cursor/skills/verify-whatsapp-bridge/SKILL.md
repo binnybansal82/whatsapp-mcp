@@ -62,12 +62,12 @@ WHATSAPP_VERIFY_EVIDENCE_DIR=/tmp/whatsapp-verify-evidence .cursor/skills/verify
 ```
 
 The command runs:
-1. Isolation preflight (refuses to start if scratch/HOME/DB/env paths are not isolated).
+1. Isolation and dependency preflight (unsets inherited HTTP proxy vars, checks that a Python 3 interpreter with the real `requests` package is available via `WHATSAPP_VERIFY_PYTHON`, `whatsapp-mcp-server/.venv/bin/python`, or PATH, and refuses to start if isolation checks fail).
 2. Real `whatsapp-bridge` binary build with `-ldflags "-X main.buildCommit=..."` and launch on `127.0.0.1:0` with `WHATSAPP_OFFLINE=1`.
 3. Doctor readiness check on `/api/status` and `messages.db` WAL pragmas.
 4. End-to-end Python `unittest` suite ([`scripts/verify_e2e.py`](./scripts/verify_e2e.py)) driving all mapped features in [`features/README.md`](./features/README.md) against the live loopback bridge and `whatsapp-mcp-server/whatsapp.py`.
-5. Go storage/WAL/busy-retry race verification (`go test -count=1 -race -v -run 'Test(SQLite|RetrySQLiteBusy|StoreChat|StoreMessage|StartRESTServer|OfflineNilClient)'`).
-6. Fail-closed verification of native JUnit XML reports (`failures == 0`, `errors == 0`, `skipped == 0`, `tests > 0`), process teardown, and evidence persistence.
+5. Go WAL/busy-retry/contact-storage/server race verification (`go test -count=1 -race -json` over the 10 required tests including `TestStoreMessageRetriesRealSQLiteBusy` and `TestHandleMessageAndHistorySyncStoreContacts`).
+6. Fail-closed verification of native JUnit XML reports (every required Go and Python test passed, zero failures/errors/skips/xfails/xpasses), clean bridge shutdown (non-zero exit or early crash fails), and evidence persistence.
 
 ## Evidence
 
