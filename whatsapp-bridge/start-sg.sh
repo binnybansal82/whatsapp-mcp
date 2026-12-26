@@ -1,5 +1,0 @@
-#!/bin/bash
-cd /Users/temp/Documents/ClaudeCode/WhatsApp/whatsapp-mcp/whatsapp-bridge
-export WHATSAPP_STORE_DIR=store
-export WHATSAPP_PORT=8080
-exec ./whatsapp-client

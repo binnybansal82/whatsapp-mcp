@@ -38,6 +38,32 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
+// buildCommit is injected at build time via -ldflags "-X main.buildCommit=...".
+var buildCommit = "dev"
+
+func newStatusHandler(client *whatsmeow.Client) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		connected := false
+		loggedIn := false
+		jid := ""
+		if client != nil {
+			connected = client.IsConnected()
+			loggedIn = client.IsLoggedIn()
+			if client.Store != nil && client.Store.ID != nil {
+				jid = client.Store.ID.String()
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"ok":        connected && loggedIn,
+			"connected": connected,
+			"logged_in": loggedIn,
+			"jid":       jid,
+			"commit":    buildCommit,
+		})
+	}
+}
+
 // Message represents a chat message for our client
 type Message struct {
 	Time      time.Time
@@ -1546,21 +1572,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for lightweight liveness/session status — used by CoS watchdog
-	http.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		connected := client.IsConnected()
-		loggedIn := client.IsLoggedIn()
-		jid := ""
-		if client.Store != nil && client.Store.ID != nil {
-			jid = client.Store.ID.String()
-		}
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"ok":        connected && loggedIn,
-			"connected": connected,
-			"logged_in": loggedIn,
-			"jid":       jid,
-		})
-	})
+	http.HandleFunc("/api/status", newStatusHandler(client))
 
 	// Ask the linked primary phone for the original message proto (caption),
 	// then return ImageMessage/VideoMessage/DocumentMessage.GetCaption().
