@@ -10,6 +10,7 @@ xpass, or missing required test.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import datetime as dt
 import io
@@ -20,6 +21,7 @@ import sqlite3
 import sys
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 
@@ -201,10 +203,12 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
 class BridgeVerificationTests(unittest.TestCase):
     env: dict[str, str] = {}
     wa = None
+    known_defects: list[str] = []
 
     @classmethod
     def setUpClass(cls) -> None:
         # Validate bridge identity strictly before seeding DB or sending any POST.
+        cls.known_defects = []
         cls.status_body = _wait_and_verify_bridge(cls.env["base_url"], cls.env["expected_commit"])
         cls.seed = _seed_synthetic_data(cls.env["db_path"], cls.env["store_dir"])
 
@@ -218,6 +222,7 @@ class BridgeVerificationTests(unittest.TestCase):
         self.assertEqual(code, 200, raw)
         body = json.loads(raw)
         self.assertTrue(body.get("ok"), raw)
+        self.assertEqual(len(body["results"]), 1, raw)
         item = body["results"][0]
         self.assertEqual(item["status"], "already_stored")
         self.assertTrue(item["stored"])
@@ -311,8 +316,16 @@ class BridgeVerificationTests(unittest.TestCase):
                 ("wal-held-1", self.seed["bob_jid"], "15550100202", "wal-held-content", now_str),
             )
             # Concurrent reads while write lock is held open.
-            self.assertGreaterEqual(len(self.wa.list_chats(limit=20)), 3)
-            self.assertNotIn("wal-held-content", self.wa.list_messages(query="wal-held-content", include_context=False))
+            wal_stdout = io.StringIO()
+            with contextlib.redirect_stdout(wal_stdout):
+                chats_during_write = self.wa.list_chats(limit=20)
+                bob_msgs_during_write = self.wa.list_messages(chat_jid=self.seed["bob_jid"], include_context=False)
+                uncommitted_query = self.wa.list_messages(query="wal-held-content", include_context=False)
+            self.assertNotIn("Database error:", wal_stdout.getvalue(), f"MCP swallowed sqlite3.Error: {wal_stdout.getvalue()!r}")
+            self.assertGreaterEqual(len(chats_during_write), 3)
+            self.assertIn("Hello from Bob", bob_msgs_during_write)
+            self.assertNotIn("wal-held-content", bob_msgs_during_write)
+            self.assertNotIn("wal-held-content", uncommitted_query)
             self._assert_stored_vcard()
             self._assert_cached_download()
             writer.execute("COMMIT")
@@ -339,9 +352,26 @@ class BridgeVerificationTests(unittest.TestCase):
         self._assert_stored_vcard()
         self._assert_cached_download()
 
-        # Exercise whatsapp.py's real HTTP client (WHATSAPP_API_BASE_URL + _bridge_headers).
+        # Exercise whatsapp.py's real HTTP client (WHATSAPP_API_BASE_URL + _bridge_headers)
+        # while containing requests strictly to the verified test bridge instance (no redirects).
+        expected_prefix = f"{self.env['base_url']}/"
+        orig_send = self.wa.requests.Session.send
+
+        def _guarded_send(session, request, **kwargs):
+            if not request.url.startswith(expected_prefix):
+                raise RuntimeError(f"Refusing off-instance download request: {request.url}")
+            if kwargs.get("allow_redirects", True):
+                raise RuntimeError(f"Refusing download request with redirects enabled: {request.url}")
+            resp = orig_send(session, request, **kwargs)
+            if resp.is_redirect or resp.is_permanent_redirect:
+                raise RuntimeError(f"Refusing redirect from {request.url} (HTTP {resp.status_code})")
+            return resp
+
         dl_buf = io.StringIO()
-        with contextlib.redirect_stdout(dl_buf):
+        with (
+            unittest.mock.patch.object(self.wa.requests.Session, "send", _guarded_send),
+            contextlib.redirect_stdout(dl_buf),
+        ):
             dl_path = self.wa.download_media("msg-media", self.seed["alice_jid"])
         self.assertIsNotNone(dl_path, dl_buf.getvalue())
         self.assertEqual(os.path.realpath(dl_path), self.seed["cached_file"])
@@ -380,13 +410,24 @@ class BridgeVerificationTests(unittest.TestCase):
         self.assertEqual(len(alice_ids), len(set(alice_ids)))
 
         # Known pre-existing main bug (tracked for Phase 3): tied last_message_time on group_jid
-        # joins twice, returning 6 duplicated rows instead of <=3 and dropping msg-g1.
-        # Pinned explicitly so the defect cannot hide as green and fails when Phase 3 fixes it.
+        # joins twice, returning 6 duplicated rows from {msg-g2, msg-g-locksender} (counts 2 and 4)
+        # and dropping msg-g1. Pinned strictly so unrelated/uniform IDs cannot pass and Phase 3's fix
+        # triggers an update to the unique <=3 assertion.
         self.assertIn(self.seed["group_jid"], ctx_chats)
         group_ids = [m["id"] for m in ctx_chats[self.seed["group_jid"]]["messages"]]
         self.assertEqual(len(group_ids), 6, "known main bug changed; update to strict unique <=3 check")
-        self.assertLess(len(set(group_ids)), len(group_ids), "known main bug changed: duplicates gone")
+        self.assertEqual(set(group_ids), {"msg-g2", "msg-g-locksender"}, f"unexpected group_ids: {group_ids}")
+        self.assertEqual(
+            sorted(collections.Counter(group_ids).values()),
+            [2, 4],
+            f"unexpected group_ids duplicate counts: {group_ids}",
+        )
         self.assertNotIn("msg-g1", group_ids, "known main bug changed: msg-g1 no longer dropped")
+        type(self).known_defects.append(
+            f"KNOWN_DEFECT (pre-existing main, Phase 3): get_chats_with_context on tied "
+            f"last_message_time ({self.seed['group_jid']}) returned {group_ids} "
+            f"(6 duplicated rows, msg-g1 dropped); pinned until Phase 3 fixes the SQL join."
+        )
 
     def test_05_locked_chat_exclusion(self) -> None:
         locked_jid = self.seed["locked_jid"]
@@ -399,7 +440,9 @@ class BridgeVerificationTests(unittest.TestCase):
             headers={"X-Bridge-Token": self.env["token"]},
         )
         self.assertEqual(code, 200, raw)
-        item = json.loads(raw)["results"][0]
+        body = json.loads(raw)
+        self.assertEqual(len(body["results"]), 1, raw)
+        item = body["results"][0]
         self.assertEqual(item["status"], "refused_locked")
         self.assertFalse(item["stored"])
         self.assertEqual(item["error"], "chat is locked")
@@ -472,6 +515,8 @@ def main() -> int:
     buf = io.StringIO()
     result = unittest.TextTestRunner(stream=buf, verbosity=2).run(suite)
     report_text = buf.getvalue()
+    if BridgeVerificationTests.known_defects:
+        report_text += "\n" + "\n".join(BridgeVerificationTests.known_defects) + "\n"
     print(report_text, end="")
     pathlib.Path(env["evidence"], "e2e-unittest.txt").write_text(report_text, encoding="utf-8")
 

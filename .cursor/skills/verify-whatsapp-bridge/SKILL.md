@@ -28,7 +28,8 @@ Ready means both:
 Before seeding or any POST, `verify_e2e.py` aborts the whole suite unless:
 1. Bound URL is loopback (`127.0.0.1:<ephemeral-port>`, never `:8080` or `:8081`) and `GET /api/status` matches the expected offline identity above.
 2. `HOME`, `WHATSAPP_STORE_DIR`, `WHATSAPP_MESSAGES_DB_PATH`, and `WHATSAPP_BRIDGE_ENV` all resolve inside `$SCRATCH` and never reference `binny-whatsapp`.
-3. `$WHATSAPP_STORE_DIR/messages.db` is in `wal` mode and `$WHATSAPP_STORE_DIR/whatsapp.db` does **not** exist.
+
+Then `test_03_sqlite_wal_pragmas_and_concurrency` additionally verifies `$WHATSAPP_STORE_DIR/messages.db` is in `wal` mode and `$WHATSAPP_STORE_DIR/whatsapp.db` does **not** exist.
 
 ## Drive
 
