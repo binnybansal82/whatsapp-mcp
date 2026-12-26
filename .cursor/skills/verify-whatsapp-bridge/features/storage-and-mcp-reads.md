@@ -1,30 +1,27 @@
 # Storage and MCP read paths
 
-Synthetic chats, messages, contacts, cached media, and vCard contact cards stored in `messages.db` are readable consistently through both the bridge HTTP endpoints (`/api/backfill-vcard`, `/api/download`) and the Python MCP read functions in `whatsapp-mcp-server/whatsapp.py`.
+Synthetic chats, messages, contacts, cached media, and vCard contact cards in `messages.db` are readable consistently through bridge HTTP endpoints and `whatsapp-mcp-server/whatsapp.py` functions (called directly; the MCP protocol server `main.py` is not launched).
 
 ## Sub-features
 
-- `store-chats-messages`: Direct and group chats with incoming/outgoing messages are returned by `list_chats`, `get_chat`, `list_messages`, `get_message_context`, `get_last_interaction`, and `get_chats_with_context`.
-- `store-contacts`: Individual contacts (excluding `@g.us` groups) are searchable via `search_contacts`, `get_direct_chat_by_contact`, and `get_contact_chats`.
-- `store-vcard`: Stored `media_type = 'vcard'` contact cards are returned by `POST /api/backfill-vcard` with `status: "already_stored"`, `stored: true`, `media_type: "vcard"`, `method: "existing"`, and intact `[Contact] ...` content, and appear in `list_messages`.
-- `store-cached-media`: Pre-existing media files under `$WHATSAPP_STORE_DIR/<chat_jid>/<filename>` are served by `POST /api/download` with `success: true`, `filename`, and the absolute path inside the scratch store without contacting WhatsApp CDN.
+- `store-chats-messages`: `list_chats`, `get_chat`, `list_messages`, `get_message_context`, `get_last_interaction`, and `get_chats_with_context` read synthetic direct/group chats and messages.
+- `store-contacts`: `search_contacts` (excluding `@g.us`), `get_direct_chat_by_contact`, and `get_contact_chats` resolve synthetic contacts.
+- `store-vcard`: `POST /api/backfill-vcard` returns stored `vcard` rows (`already_stored`/`existing`) and `list_messages` surfaces the text; Go tests cover ingestion/upgrade.
+- `store-cached-media`: `POST /api/download` and `whatsapp.download_media()` (exercising `WHATSAPP_API_BASE_URL` over real HTTP) return cached files inside `$WHATSAPP_STORE_DIR`.
 
 ## How to get to it (user POV)
 
-- MCP tools in `whatsapp-mcp-server/main.py` call `whatsapp.py` read functions against `messages.db`.
-- Backfill and media helpers call `POST /api/backfill-vcard` and `POST /api/download` against the bridge HTTP server.
+- `whatsapp-mcp-server/main.py` delegates to `whatsapp.py` read/HTTP functions; helpers call `POST /api/backfill-vcard` and `POST /api/download`.
 
 ## Driving it with the verification harness
 
-Preconditions: Isolated offline bridge running on `127.0.0.1:<port>` with synthetic direct chats, a group chat, text messages, a `vcard` message, and a cached media file seeded in `$WHATSAPP_STORE_DIR`.
+Preconditions: Isolated offline bridge with seeded synthetic direct/group chats, messages, a `vcard` message, and a cached media file in `$WHATSAPP_STORE_DIR`.
 
-- **Read chats and messages via MCP**: Call `whatsapp.list_chats()`, `whatsapp.get_chat()`, `whatsapp.list_messages(query=...)`, `whatsapp.get_message_context()`, `whatsapp.get_last_interaction()`, and `whatsapp.get_chats_with_context(only_incoming=True)` -> expected synthetic chats, messages, and context windows are returned.
-- **Read contacts via MCP**: Call `whatsapp.search_contacts()`, `whatsapp.get_direct_chat_by_contact()`, and `whatsapp.get_contact_chats()` -> synthetic direct contact is returned and `@g.us` group is excluded from `search_contacts`.
-- **Read stored vCard via bridge and MCP**: `POST /api/backfill-vcard` targeting the seeded vCard message ID -> HTTP `200`, `results[0].status == "already_stored"`, `results[0].stored == true`, `results[0].media_type == "vcard"`, `results[0].content` contains `[Contact]`. Also confirm `whatsapp.list_messages(query="[Contact]")` includes the vCard text, and run the required Go contact/vCard storage tests (`TestHandleMessageAndHistorySyncStoreContacts`, `TestStoreMessageVCardUpgradeAndProtection`) to prove production contact-card ingestion and upgrade paths.
-- **Read cached media via bridge**: `POST /api/download` targeting the seeded cached media message -> HTTP `200`, `success: true`, and `path` resolves inside `$WHATSAPP_STORE_DIR`.
+- **Chats, messages, contacts**: Call `whatsapp.list_chats()`, `get_chat()`, `list_messages(query=...)`, `get_message_context()`, `get_last_interaction()`, `search_contacts()`, `get_direct_chat_by_contact()`, `get_contact_chats()`, and `get_chats_with_context(only_incoming=True, context_messages=3)` -> exact message IDs, uniqueness, and limit (`<=3`) are asserted for unique `last_message_time` (`alice_jid`).
+- **Known defect (pinned, Phase 3)**: On `group_jid`, two messages share `last_message_time`, exposing a pre-existing `main` join bug in `whatsapp.py` `get_chats_with_context` (returns 6 duplicated rows and drops `msg-g1`). The harness pins this buggy output explicitly so it cannot pass silently and fails when Phase 3 fixes the query.
+- **vCard & cached media**: Assert `POST /api/backfill-vcard`, `POST /api/download`, `whatsapp.download_media()`, and Go tests `TestHandleMessageAndHistorySyncStoreContacts` and `TestStoreMessageVCardUpgradeAndProtection`.
 
 ## Gotchas
 
-- `whatsapp-mcp-server/whatsapp.py` defaults `MESSAGES_DB_PATH` relative to its own source file; always set `WHATSAPP_MESSAGES_DB_PATH` before importing `whatsapp` and assert `whatsapp.MESSAGES_DB_PATH` is inside `$SCRATCH`.
-- `list_messages()` returns a formatted string (not a list of `Message` objects) on success; assert on the formatted text.
-- Group chats in `get_chats_with_context(group_require_my_activity=True)` require an `is_from_me = 1` message within `group_activity_days` (default 7 days), so seed timestamps relative to current UTC time.
+- Set `WHATSAPP_MESSAGES_DB_PATH` and `WHATSAPP_API_BASE_URL` before importing `whatsapp.py`; `list_messages()` returns a formatted string.
+- `get_chats_with_context(group_require_my_activity=True)` requires an `is_from_me = 1` group message within `group_activity_days` (default 7 days).
