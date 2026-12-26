@@ -6,15 +6,17 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
-	_ "github.com/mattn/go-sqlite3"
+	sqlite3 "github.com/mattn/go-sqlite3"
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
@@ -1514,4 +1516,197 @@ func TestHandleHistorySyncOlderPagePreservesActiveChatLastMessageTime(t *testing
 	if !gotActive.Equal(newerTS) {
 		t.Fatalf("active chat last_message_time after newer msg = %v, want %v", gotActive, newerTS)
 	}
+}
+
+func TestNewMessageStoreEnablesWALAndBusyTimeout(t *testing.T) {
+	origStoreDir := storeDir
+	tmpDir := t.TempDir()
+	storeDir = tmpDir
+	t.Cleanup(func() { storeDir = origStoreDir })
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore() failed: %v", err)
+	}
+	defer store.Close()
+
+	var journalMode string
+	if err := store.db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatalf("query journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("journal_mode = %q, want %q", journalMode, "wal")
+	}
+
+	var busyTimeout int
+	if err := store.db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatalf("query busy_timeout: %v", err)
+	}
+	if busyTimeout != 15000 {
+		t.Fatalf("busy_timeout = %d, want 15000", busyTimeout)
+	}
+
+	var foreignKeys int
+	if err := store.db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		t.Fatalf("query foreign_keys: %v", err)
+	}
+	if foreignKeys != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", foreignKeys)
+	}
+
+	var synchronous int
+	if err := store.db.QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil {
+		t.Fatalf("query synchronous: %v", err)
+	}
+	if synchronous != 1 { // NORMAL
+		t.Fatalf("synchronous = %d, want 1 (NORMAL)", synchronous)
+	}
+
+	if got := store.db.Stats().MaxOpenConnections; got != 1 {
+		t.Fatalf("MaxOpenConnections = %d, want 1", got)
+	}
+}
+
+func TestConcurrentReadTransactionDoesNotBlockWrites(t *testing.T) {
+	origStoreDir := storeDir
+	tmpDir := t.TempDir()
+	storeDir = tmpDir
+	t.Cleanup(func() { storeDir = origStoreDir })
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore() failed: %v", err)
+	}
+	defer store.Close()
+
+	chatJID := "15550100901@s.whatsapp.net"
+	ts1 := time.Unix(1700010000, 0).UTC()
+	if err := store.StoreChat(chatJID, "Synthetic WAL Chat", ts1); err != nil {
+		t.Fatalf("seed StoreChat: %v", err)
+	}
+	if err := store.StoreMessage("WAL_SEED_1", chatJID, "15550100901", "seed message", ts1, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("seed StoreMessage: %v", err)
+	}
+
+	// Simulate an external read-only sqlite3 process holding an open read transaction.
+	dbPath := filepath.Join(tmpDir, "messages.db")
+	readerDB, err := sql.Open("sqlite3", fmt.Sprintf("file:%s?mode=ro", dbPath))
+	if err != nil {
+		t.Fatalf("open external reader: %v", err)
+	}
+	defer readerDB.Close()
+
+	tx, err := readerDB.Begin()
+	if err != nil {
+		t.Fatalf("begin external read tx: %v", err)
+	}
+	defer tx.Rollback()
+
+	// Execute a query inside the transaction so SQLite actually acquires the read lock/snapshot.
+	var countBefore int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM messages WHERE chat_jid = ?", chatJID).Scan(&countBefore); err != nil {
+		t.Fatalf("external reader select: %v", err)
+	}
+	if countBefore != 1 {
+		t.Fatalf("countBefore = %d, want 1", countBefore)
+	}
+
+	// While the external read transaction is open, StoreChat and StoreMessage must succeed without locking out.
+	ts2 := ts1.Add(10 * time.Second)
+	if err := store.StoreChat(chatJID, "Synthetic WAL Chat Updated", ts2); err != nil {
+		t.Fatalf("StoreChat under concurrent read tx failed: %v", err)
+	}
+	if err := store.StoreMessage("WAL_CONCURRENT_1", chatJID, "15550100901", "incoming while reader active", ts2, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage under concurrent read tx failed: %v", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit external read tx: %v", err)
+	}
+
+	// Verify the new message is visible to a fresh read from the external connection.
+	var gotContent string
+	if err := readerDB.QueryRow("SELECT content FROM messages WHERE id = ? AND chat_jid = ?", "WAL_CONCURRENT_1", chatJID).Scan(&gotContent); err != nil {
+		t.Fatalf("external reader verify new message: %v", err)
+	}
+	if gotContent != "incoming while reader active" {
+		t.Fatalf("gotContent = %q, want %q", gotContent, "incoming while reader active")
+	}
+}
+
+func TestRetrySQLiteBusy(t *testing.T) {
+	t.Run("retries transient lock errors and succeeds once cleared", func(t *testing.T) {
+		transientErrs := []error{
+			errors.New("database is locked"),
+			errors.New("database table is locked"),
+			sqlite3.Error{Code: sqlite3.ErrBusy},
+			sqlite3.Error{Code: sqlite3.ErrLocked},
+		}
+		attempts := 0
+		var sleeps []time.Duration
+		err := retrySQLiteBusyWith(func() error {
+			attempts++
+			if attempts <= len(transientErrs) {
+				return transientErrs[attempts-1]
+			}
+			return nil
+		}, 5, 10*time.Millisecond, 50*time.Millisecond, func(d time.Duration) {
+			sleeps = append(sleeps, d)
+		})
+		if err != nil {
+			t.Fatalf("expected success after retries, got %v", err)
+		}
+		if attempts != 5 {
+			t.Fatalf("attempts = %d, want 5", attempts)
+		}
+		if len(sleeps) != 4 {
+			t.Fatalf("sleeps = %d, want 4", len(sleeps))
+		}
+		for i, d := range sleeps {
+			if d <= 0 || d > 50*time.Millisecond {
+				t.Fatalf("sleep[%d] = %v, want in (0, 50ms]", i, d)
+			}
+		}
+	})
+
+	t.Run("returns last error when retries exhausted", func(t *testing.T) {
+		attempts := 0
+		sleepCount := 0
+		lockErr := errors.New("database is locked")
+		err := retrySQLiteBusyWith(func() error {
+			attempts++
+			return lockErr
+		}, 3, 5*time.Millisecond, 20*time.Millisecond, func(time.Duration) {
+			sleepCount++
+		})
+		if !errors.Is(err, lockErr) {
+			t.Fatalf("got err = %v, want %v", err, lockErr)
+		}
+		if attempts != 3 || sleepCount != 2 {
+			t.Fatalf("got attempts=%d sleeps=%d, want 3 and 2", attempts, sleepCount)
+		}
+	})
+
+	t.Run("fails immediately on non-lock errors", func(t *testing.T) {
+		nonLockErrs := []error{
+			errors.New("UNIQUE constraint failed: messages.id"),
+			sqlite3.Error{Code: sqlite3.ErrConstraint},
+		}
+		for _, wantErr := range nonLockErrs {
+			attempts := 0
+			sleepCount := 0
+			err := retrySQLiteBusyWith(func() error {
+				attempts++
+				return wantErr
+			}, 5, 10*time.Millisecond, 50*time.Millisecond, func(time.Duration) {
+				sleepCount++
+			})
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("got err = %v, want %v", err, wantErr)
+			}
+			if attempts != 1 || sleepCount != 0 {
+				t.Fatalf("non-lock err retried: attempts=%d sleeps=%d, want 1 and 0", attempts, sleepCount)
+			}
+		}
+	})
 }

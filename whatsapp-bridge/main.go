@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -21,7 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	_ "github.com/mattn/go-sqlite3"
+	sqlite3 "github.com/mattn/go-sqlite3"
 	"github.com/mdp/qrterminal"
 
 	"bytes"
@@ -52,6 +53,73 @@ type MessageStore struct {
 	db *sql.DB
 }
 
+const (
+	sqliteBusyTimeoutMS   = 15000
+	sqliteBusyMaxAttempts = 5
+	sqliteBusyBaseDelay   = 25 * time.Millisecond
+	sqliteBusyMaxDelay    = 400 * time.Millisecond
+)
+
+func isSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqliteErr sqlite3.Error
+	if errors.As(err, &sqliteErr) {
+		if sqliteErr.Code == sqlite3.ErrBusy || sqliteErr.Code == sqlite3.ErrLocked {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked")
+}
+
+func retrySQLiteBusy(op func() error) error {
+	return retrySQLiteBusyWith(op, sqliteBusyMaxAttempts, sqliteBusyBaseDelay, sqliteBusyMaxDelay, time.Sleep)
+}
+
+func retrySQLiteBusyWith(op func() error, maxAttempts int, baseDelay, maxDelay time.Duration, sleep func(time.Duration)) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	var err error
+	delay := baseDelay
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err = op()
+		if err == nil || !isSQLiteBusyError(err) {
+			return err
+		}
+		if attempt == maxAttempts-1 {
+			break
+		}
+		wait := delay
+		if maxDelay > 0 && wait > maxDelay {
+			wait = maxDelay
+		}
+		if wait > 0 {
+			jitter := time.Duration(rand.Int63n(int64(wait/2) + 1))
+			wait += jitter
+			if maxDelay > 0 && wait > maxDelay {
+				wait = maxDelay
+			}
+			sleep(wait)
+		}
+		if delay > 0 {
+			delay *= 2
+			if maxDelay > 0 && delay > maxDelay {
+				delay = maxDelay
+			}
+		}
+	}
+	return err
+}
+
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
@@ -59,10 +127,58 @@ func NewMessageStore() (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
-	// Open SQLite database for messages
-	db, err := sql.Open("sqlite3", fmt.Sprintf("file:%s/messages.db?_foreign_keys=on", storeDir))
+	// Open SQLite database for messages with WAL mode, busy timeout, and foreign keys
+	dbPath := filepath.Join(storeDir, "messages.db")
+	dsn := fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=%d&_foreign_keys=on", dbPath, sqliteBusyTimeoutMS)
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open message database: %v", err)
+	}
+
+	// Serialize access through a single connection so connection-scoped pragmas always apply.
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA busy_timeout=%d", sqliteBusyTimeoutMS)); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to set busy_timeout pragma: %v", err)
+	}
+	var busyTimeout int
+	if err := db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to verify busy_timeout pragma: %v", err)
+	}
+	if busyTimeout != sqliteBusyTimeoutMS {
+		db.Close()
+		return nil, fmt.Errorf("unexpected busy_timeout pragma: got %d, want %d", busyTimeout, sqliteBusyTimeoutMS)
+	}
+
+	var journalMode string
+	if err := db.QueryRow("PRAGMA journal_mode=WAL").Scan(&journalMode); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to enable WAL journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		db.Close()
+		return nil, fmt.Errorf("unexpected journal_mode: got %q, want %q", journalMode, "wal")
+	}
+
+	if _, err := db.Exec("PRAGMA synchronous=NORMAL"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to set synchronous pragma: %v", err)
+	}
+
+	if _, err := db.Exec("PRAGMA foreign_keys=ON"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to enable foreign_keys pragma: %v", err)
+	}
+	var foreignKeys int
+	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to verify foreign_keys pragma: %v", err)
+	}
+	if foreignKeys != 1 {
+		db.Close()
+		return nil, fmt.Errorf("unexpected foreign_keys pragma: got %d, want 1", foreignKeys)
 	}
 
 	// Create tables if they don't exist
@@ -109,8 +225,9 @@ func (store *MessageStore) Close() error {
 
 // Store a chat in the database
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
-	_, err := store.db.Exec(
-		`INSERT INTO chats (jid, name, last_message_time, locked) VALUES (?, ?, ?, 0)
+	return retrySQLiteBusy(func() error {
+		_, err := store.db.Exec(
+			`INSERT INTO chats (jid, name, last_message_time, locked) VALUES (?, ?, ?, 0)
 		 ON CONFLICT(jid) DO UPDATE SET
 		   name = excluded.name,
 		   last_message_time = CASE
@@ -124,9 +241,10 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 		     WHEN excluded.last_message_time > chats.last_message_time THEN excluded.last_message_time
 		     ELSE chats.last_message_time
 		   END`,
-		jid, name, lastMessageTime,
-	)
-	return err
+			jid, name, lastMessageTime,
+		)
+		return err
+	})
 }
 
 func (store *MessageStore) UpdateChatName(jid, name string) error {
@@ -200,8 +318,9 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		return nil
 	}
 
-	_, err := store.db.Exec(
-		`INSERT INTO messages
+	return retrySQLiteBusy(func() error {
+		_, err := store.db.Exec(
+			`INSERT INTO messages
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id, chat_jid) DO UPDATE SET
@@ -240,9 +359,10 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 				THEN excluded.sender
 				ELSE messages.sender
 			END`,
-		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
-	)
-	return err
+			id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
+		)
+		return err
+	})
 }
 
 // Get messages from a chat
@@ -2155,6 +2275,7 @@ func migrateLidJIDs(client *whatsmeow.Client, messageStore *MessageStore, logger
 			lidJIDs = append(lidJIDs, jid)
 		}
 	}
+	rows.Close()
 
 	if len(lidJIDs) == 0 {
 		return
@@ -2279,6 +2400,7 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore) {
 		}
 		chats = append(chats, ci)
 	}
+	rows.Close()
 
 	// Now get the actual oldest message per chat
 	for _, ci := range chats {
