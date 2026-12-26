@@ -251,11 +251,7 @@ func (store *MessageStore) Close() error {
 	return store.db.Close()
 }
 
-// Store a chat in the database
-func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
-	return store.retrySQLiteBusy(func() error {
-		_, err := store.db.Exec(
-			`INSERT INTO chats (jid, name, last_message_time, locked) VALUES (?, ?, ?, 0)
+const upsertChatSQL = `INSERT INTO chats (jid, name, last_message_time, locked) VALUES (?, ?, ?, 0)
 		 ON CONFLICT(jid) DO UPDATE SET
 		   name = excluded.name,
 		   last_message_time = CASE
@@ -268,10 +264,92 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 		       END
 		     WHEN excluded.last_message_time > chats.last_message_time THEN excluded.last_message_time
 		     ELSE chats.last_message_time
-		   END`,
-			jid, name, lastMessageTime,
-		)
+		   END`
+
+const upsertMessageSQL = `INSERT INTO messages
+		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id, chat_jid) DO UPDATE SET
+			content = CASE
+				WHEN (messages.content IS NULL OR messages.content = '')
+					AND excluded.content IS NOT NULL
+					AND excluded.content != ''
+				THEN excluded.content
+				WHEN (messages.media_type IS NULL OR messages.media_type = '')
+					AND trim(coalesce(messages.content, '')) != ''
+					AND excluded.media_type = 'vcard'
+					AND length(excluded.content) > 13 + length(trim(messages.content))
+					AND lower(substr(excluded.content, 1, 13 + length(trim(messages.content)))) =
+						lower('[Contact] ' || trim(messages.content) || ' | ')
+				THEN excluded.content
+				ELSE messages.content
+			END,
+			media_type = CASE
+				WHEN (messages.media_type IS NULL OR messages.media_type = '')
+					AND trim(coalesce(messages.content, '')) != ''
+					AND excluded.media_type = 'vcard'
+					AND length(excluded.content) > 13 + length(trim(messages.content))
+					AND lower(substr(excluded.content, 1, 13 + length(trim(messages.content)))) =
+						lower('[Contact] ' || trim(messages.content) || ' | ')
+				THEN excluded.media_type
+				ELSE messages.media_type
+			END,
+			sender = CASE
+				WHEN (messages.sender IS NULL OR messages.sender = ''
+					OR (messages.chat_jid LIKE '%@g.us'
+						AND messages.sender = substr(messages.chat_jid, 1, instr(messages.chat_jid, '@') - 1)))
+					AND excluded.sender IS NOT NULL
+					AND excluded.sender != ''
+					AND NOT (messages.chat_jid LIKE '%@g.us'
+						AND excluded.sender = substr(messages.chat_jid, 1, instr(messages.chat_jid, '@') - 1))
+				THEN excluded.sender
+				ELSE messages.sender
+			END`
+
+// Store a chat in the database
+func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
+	return store.retrySQLiteBusy(func() error {
+		_, err := store.db.Exec(upsertChatSQL, jid, name, lastMessageTime)
 		return err
+	})
+}
+
+// StoreChatAndMessage atomically upserts a chat and its message in one transaction.
+func (store *MessageStore) StoreChatAndMessage(
+	chatJID, chatName string,
+	id, sender, content string, timestamp time.Time, isFromMe bool,
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
+) error {
+	if content == "" && mediaType == "" {
+		return nil
+	}
+	return store.retrySQLiteBusy(func() error {
+		tx, err := store.db.Begin()
+		if err != nil {
+			return fmt.Errorf("begin store chat+message tx: %w", err)
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+
+		if _, err := tx.Exec(upsertChatSQL, chatJID, chatName, timestamp); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			upsertMessageSQL,
+			id, chatJID, sender, content, timestamp, isFromMe,
+			mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
+		); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		committed = true
+		return nil
 	})
 }
 
@@ -352,45 +430,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 
 	return store.retrySQLiteBusy(func() error {
 		_, err := store.db.Exec(
-			`INSERT INTO messages
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id, chat_jid) DO UPDATE SET
-			content = CASE
-				WHEN (messages.content IS NULL OR messages.content = '')
-					AND excluded.content IS NOT NULL
-					AND excluded.content != ''
-				THEN excluded.content
-				WHEN (messages.media_type IS NULL OR messages.media_type = '')
-					AND trim(coalesce(messages.content, '')) != ''
-					AND excluded.media_type = 'vcard'
-					AND length(excluded.content) > 13 + length(trim(messages.content))
-					AND lower(substr(excluded.content, 1, 13 + length(trim(messages.content)))) =
-						lower('[Contact] ' || trim(messages.content) || ' | ')
-				THEN excluded.content
-				ELSE messages.content
-			END,
-			media_type = CASE
-				WHEN (messages.media_type IS NULL OR messages.media_type = '')
-					AND trim(coalesce(messages.content, '')) != ''
-					AND excluded.media_type = 'vcard'
-					AND length(excluded.content) > 13 + length(trim(messages.content))
-					AND lower(substr(excluded.content, 1, 13 + length(trim(messages.content)))) =
-						lower('[Contact] ' || trim(messages.content) || ' | ')
-				THEN excluded.media_type
-				ELSE messages.media_type
-			END,
-			sender = CASE
-				WHEN (messages.sender IS NULL OR messages.sender = ''
-					OR (messages.chat_jid LIKE '%@g.us'
-						AND messages.sender = substr(messages.chat_jid, 1, instr(messages.chat_jid, '@') - 1)))
-					AND excluded.sender IS NOT NULL
-					AND excluded.sender != ''
-					AND NOT (messages.chat_jid LIKE '%@g.us'
-						AND excluded.sender = substr(messages.chat_jid, 1, instr(messages.chat_jid, '@') - 1))
-				THEN excluded.sender
-				ELSE messages.sender
-			END`,
+			upsertMessageSQL,
 			id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
 		)
 		return err
@@ -559,16 +599,13 @@ func recordSentMessage(sc sendClient, messageStore *MessageStore, recipientJID t
 		ts = time.Now().UTC()
 	}
 
-	chatName := sc.LookupChatName(messageStore, resolvedChat, chatJID, sender)
-	if err := messageStore.StoreChat(chatJID, chatName, ts); err != nil {
-		return fmt.Errorf("store sent chat %s: %w", chatJID, err)
-	}
-
+	chatName := sc.LookupChatName(messageStore, resolvedChat, chatJID, resolvedChat.User)
 	content := extractTextContent(msg)
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
-	if err := messageStore.StoreMessage(
-		msgID,
+	if err := messageStore.StoreChatAndMessage(
 		chatJID,
+		chatName,
+		msgID,
 		sender,
 		content,
 		ts,
@@ -581,7 +618,7 @@ func recordSentMessage(sc sendClient, messageStore *MessageStore, recipientJID t
 		fileEncSHA256,
 		fileLength,
 	); err != nil {
-		return fmt.Errorf("store sent message %s: %w", msgID, err)
+		return fmt.Errorf("store sent message %s for %s: %w", msgID, maskJID(chatJID), err)
 	}
 	return nil
 }
@@ -783,6 +820,7 @@ func sendWhatsAppMessageWithClient(sc sendClient, messageStore *MessageStore, re
 
 	if err := recordSentMessage(sc, messageStore, recipientJID, sendResp, msg); err != nil {
 		fmt.Printf("Warning: sent message id=%s to=%s but failed to record locally: %v\n", sendResp.ID, maskJID(recipient), err)
+		return true, fmt.Sprintf("Message sent to %s (warning: failed to persist locally)", recipient)
 	}
 
 	return true, fmt.Sprintf("Message sent to %s", recipient)
@@ -1203,6 +1241,33 @@ func messageFieldNames(msg *waProto.Message) string {
 	return strings.Join(names, ",")
 }
 
+// reconcileLidAlias atomically merges any pre-existing @lid chat/messages into
+// the canonical @s.whatsapp.net chat once a verified LID-to-PN mapping is known.
+func reconcileLidAlias(
+	messageStore *MessageStore,
+	rawChat, resolvedChat types.JID,
+	lookupLID func(types.JID) (types.JID, bool),
+	logger waLog.Logger,
+) {
+	if messageStore == nil {
+		return
+	}
+	pnJID := resolvedChat.String()
+	if rawChat.Server == "lid" && resolvedChat.Server == "s.whatsapp.net" && rawChat.String() != pnJID {
+		if err := messageStore.MigrateLidJID(rawChat.String(), pnJID); err != nil && logger != nil {
+			logger.Warnf("Failed to reconcile @lid alias %s -> %s: %v", maskJID(rawChat.String()), maskJID(pnJID), err)
+		}
+		return
+	}
+	if resolvedChat.Server == "s.whatsapp.net" && lookupLID != nil {
+		if lid, ok := lookupLID(resolvedChat); ok && !lid.IsEmpty() && lid.Server == "lid" {
+			if err := messageStore.MigrateLidJID(lid.String(), pnJID); err != nil && logger != nil {
+				logger.Warnf("Failed to reconcile @lid alias %s -> %s: %v", maskJID(lid.String()), maskJID(pnJID), err)
+			}
+		}
+	}
+}
+
 // Handle regular incoming messages with media support
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
 	// Save message to database. Always store under the phone JID so lock
@@ -1211,6 +1276,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	chatJID := chat.String()
 	var selfUser string
 	var lookupPN func(types.JID) (types.JID, bool)
+	var lookupLID func(types.JID) (types.JID, bool)
 	if client != nil && client.Store != nil {
 		if client.Store.ID != nil {
 			selfUser = client.Store.ID.User
@@ -1223,8 +1289,16 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 				}
 				return pn, true
 			}
+			lookupLID = func(pn types.JID) (types.JID, bool) {
+				lid, err := client.Store.LIDs.GetLIDForPN(context.Background(), pn)
+				if err != nil || lid.IsEmpty() {
+					return types.JID{}, false
+				}
+				return lid, true
+			}
 		}
 	}
+	reconcileLidAlias(messageStore, msg.Info.Chat, chat, lookupLID, logger)
 	sender := resolveLiveSender(
 		msg.Info.IsFromMe,
 		msg.Info.IsGroup,
@@ -1888,11 +1962,25 @@ func whatsappSessionDBDSN(dir string) string {
 	return fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=%d&_foreign_keys=on", dbPath, sqliteBusyTimeoutMS)
 }
 
-func openWhatsAppSessionStore(ctx context.Context, dir string, dbLog waLog.Logger) (*sqlstore.Container, error) {
+func openWhatsAppSessionStoreWithDB(ctx context.Context, dir string, dbLog waLog.Logger) (*sqlstore.Container, *sql.DB, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create store directory: %w", err)
+		return nil, nil, fmt.Errorf("failed to create store directory: %w", err)
 	}
-	return sqlstore.New(ctx, "sqlite3", whatsappSessionDBDSN(dir), dbLog)
+	db, err := sql.Open("sqlite3", whatsappSessionDBDSN(dir))
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open whatsapp session database: %w", err)
+	}
+	container := sqlstore.NewWithDB(db, "sqlite3", dbLog)
+	if err := container.Upgrade(ctx); err != nil {
+		_ = container.Close()
+		return nil, nil, fmt.Errorf("failed to upgrade whatsapp session database: %w", err)
+	}
+	return container, db, nil
+}
+
+func openWhatsAppSessionStore(ctx context.Context, dir string, dbLog waLog.Logger) (*sqlstore.Container, error) {
+	container, _, err := openWhatsAppSessionStoreWithDB(ctx, dir, dbLog)
+	return container, err
 }
 
 func waitForShutdown(srv *http.Server) {
@@ -2457,6 +2545,15 @@ func (store *MessageStore) MigrateLidJID(lidJID, pnJID string) error {
 				_ = tx.Rollback()
 			}
 		}()
+
+		// No-op if the @lid chat does not exist.
+		var exists int
+		if err := tx.QueryRow(`SELECT 1 FROM chats WHERE jid = ?`, lidJID).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return fmt.Errorf("check lid chat %s: %w", maskJID(lidJID), err)
+		}
 
 		// Ensure the target chat exists
 		if _, err := tx.Exec(

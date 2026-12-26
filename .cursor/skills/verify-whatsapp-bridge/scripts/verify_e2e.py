@@ -325,6 +325,17 @@ class BridgeVerificationTests(unittest.TestCase):
             self.wa._connect_readonly(missing_db)
         self.assertFalse(os.path.exists(missing_db), "read-only MCP connect must not create missing DB")
 
+        # Verify padel read-only tools succeed on a DB without a padel_config table.
+        import padel as padel_mod
+        padel_matches = padel_mod.find_padel_matches("2026-12-26", "2026-12-27")
+        self.assertIsInstance(padel_matches, list)
+        self.assertFalse(any(isinstance(m, dict) and "error" in m for m in padel_matches), padel_matches)
+        padel_groups = padel_mod.discover_padel_groups()
+        self.assertIsInstance(padel_groups, dict)
+        self.assertNotIn("error", padel_groups, padel_groups)
+        self.assertIn("known_groups", padel_groups)
+        self.assertIn("new_groups", padel_groups)
+
         # Deterministic WAL overlap: hold a real SQLite write transaction open while
         # Python MCP reads and bridge HTTP reads (/api/backfill-vcard, /api/download) complete.
         now_str = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(sep=" ")

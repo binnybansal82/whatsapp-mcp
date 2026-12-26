@@ -62,12 +62,12 @@ WEEKDAYS = {
 }
 
 
-def _ensure_padel_config_table(cursor):
-    cursor.execute("CREATE TABLE IF NOT EXISTS padel_config (key TEXT PRIMARY KEY, value TEXT)")
-
-
 def _get_padel_match_groups(cursor):
-    _ensure_padel_config_table(cursor)
+    cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'padel_config'"
+    )
+    if not cursor.fetchone():
+        return DEFAULT_PADEL_MATCH_GROUPS
     cursor.execute("SELECT value FROM padel_config WHERE key = 'padel_match_groups'")
     row = cursor.fetchone()
     if row:

@@ -268,7 +268,8 @@ func TestSendHandlerRecordsMessageAndDeduplicatesEcho(t *testing.T) {
 		t.Fatalf("expected success=true, got %+v", resp)
 	}
 
-	// Verify immediate visibility in messages.db under canonical pnJID.
+	// Verify immediate visibility in messages.db under canonical pnJID, and that
+	// unsaved direct chat name falls back to recipient user (not SelfUser).
 	var gotID, gotSender, gotContent string
 	var gotTS time.Time
 	var gotFromMe bool
@@ -280,6 +281,107 @@ func TestSendHandlerRecordsMessageAndDeduplicatesEcho(t *testing.T) {
 	}
 	if gotID != "WA-SENT-001" || gotSender != "15550100000" || gotContent != "hello from api send" || !gotFromMe || !gotTS.Equal(sentTS) {
 		t.Fatalf("unexpected stored sent row: id=%q sender=%q content=%q fromMe=%v ts=%v", gotID, gotSender, gotContent, gotFromMe, gotTS)
+	}
+	var gotChatName string
+	if err := store.db.QueryRow(`SELECT name FROM chats WHERE jid = ?`, pnJID).Scan(&gotChatName); err != nil {
+		t.Fatalf("read chat name: %v", err)
+	}
+	if gotChatName != "15550100123" {
+		t.Fatalf("chat name = %q, want recipient user %q (must not store SelfUser)", gotChatName, "15550100123")
+	}
+
+	// Unmapped @lid send followed by phone-resolved echo must reconcile into one row.
+	unmappedLID := "888000999111@lid"
+	latePN := "15550100456@s.whatsapp.net"
+	parsedLatePN, _ := types.ParseJID(latePN)
+	parsedUnmappedLID, _ := types.ParseJID(unmappedLID)
+	lateTS := time.Unix(1700001250, 0).UTC()
+	fc.nextResp = whatsmeow.SendResponse{ID: "WA-SENT-UNMAPPED-LID", Timestamp: lateTS}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
+		`{"recipient":"`+unmappedLID+`","message":"sent before lid mapping existed"}`,
+	))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unmapped @lid /api/send status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Mapping becomes known when echo arrives under latePN.
+	reconcileLidAlias(store, parsedUnmappedLID, parsedLatePN, nil, waLog.Noop)
+	handleMessage(nil, store, &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     parsedLatePN,
+				Sender:   types.JID{User: "15550100000", Server: "s.whatsapp.net"},
+				IsFromMe: true,
+			},
+			ID:        "WA-SENT-UNMAPPED-LID",
+			Timestamp: lateTS,
+		},
+		Message: &waProto.Message{
+			Conversation: proto.String("sent before lid mapping existed"),
+		},
+	}, waLog.Noop)
+
+	var totalAcrossChats, lidChatLeft int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id = 'WA-SENT-UNMAPPED-LID'`).Scan(&totalAcrossChats); err != nil {
+		t.Fatalf("count across chats: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM chats WHERE jid = ?`, unmappedLID).Scan(&lidChatLeft); err != nil {
+		t.Fatalf("count unmapped lid chat: %v", err)
+	}
+	if totalAcrossChats != 1 || lidChatLeft != 0 {
+		t.Fatalf("late LID reconciliation failed: totalAcrossChats=%d lidChatLeft=%d, want 1, 0", totalAcrossChats, lidChatLeft)
+	}
+
+	// Interrupted/failed outbound persistence must roll back the chat timestamp,
+	// mask the JID in the error, and still return success=true with a local-persistence warning.
+	if _, err := store.db.Exec(`
+		CREATE TRIGGER fail_outbound_insert
+		BEFORE INSERT ON messages
+		WHEN NEW.id = 'WA-SENT-FAIL-LOCAL'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated outbound insert failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create outbound abort trigger: %v", err)
+	}
+	failTS := time.Unix(1700009999, 0).UTC()
+	fc.nextResp = whatsmeow.SendResponse{ID: "WA-SENT-FAIL-LOCAL", Timestamp: failTS}
+
+	recErr := recordSentMessage(fc, store, parsedPN, fc.nextResp, &waProto.Message{Conversation: proto.String("will fail locally")})
+	if recErr == nil || !strings.Contains(recErr.Error(), "simulated outbound insert failure") {
+		t.Fatalf("recordSentMessage err = %v, want simulated outbound insert failure", recErr)
+	}
+	if strings.Contains(recErr.Error(), pnJID) {
+		t.Fatalf("recordSentMessage error leaked raw JID %q: %v", pnJID, recErr)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
+		`{"recipient":"`+pnJID+`","message":"will fail locally"}`,
+	))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("failed-local-persist /api/send status = %d, want 200", rec.Code)
+	}
+	var failResp SendMessageResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &failResp); err != nil {
+		t.Fatalf("decode failed-local-persist resp: %v", err)
+	}
+	if !failResp.Success || !strings.Contains(failResp.Message, "failed to persist locally") {
+		t.Fatalf("unexpected failed-local-persist response: %+v", failResp)
+	}
+	var pnLastTime time.Time
+	if err := store.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, pnJID).Scan(&pnLastTime); err != nil {
+		t.Fatalf("read pn last_message_time: %v", err)
+	}
+	if !pnLastTime.Equal(sentTS) {
+		t.Fatalf("chats.last_message_time advanced to %v on aborted message insert, want rollback to %v", pnLastTime, sentTS)
+	}
+	if _, err := store.db.Exec(`DROP TRIGGER fail_outbound_insert`); err != nil {
+		t.Fatalf("drop outbound trigger: %v", err)
 	}
 
 	// Simulate an echoed live event with the same WhatsApp message ID -> no duplicate row.
@@ -495,46 +597,41 @@ func TestSQLiteBusyRetryOnRemainingWrites(t *testing.T) {
 
 func TestOpenWhatsAppSessionStoreEnablesWALAndBusyTimeout(t *testing.T) {
 	dir := t.TempDir()
-	dsn := whatsappSessionDBDSN(dir)
-	for _, want := range []string{"_journal_mode=WAL", "_busy_timeout=15000", "_foreign_keys=on"} {
-		if !strings.Contains(dsn, want) {
-			t.Fatalf("whatsappSessionDBDSN(%q) = %q, missing %q", dir, dsn, want)
-		}
-	}
-
-	container, err := openWhatsAppSessionStore(context.Background(), dir, waLog.Noop)
+	container, prodDB, err := openWhatsAppSessionStoreWithDB(context.Background(), dir, waLog.Noop)
 	if err != nil {
-		t.Fatalf("openWhatsAppSessionStore: %v", err)
+		t.Fatalf("openWhatsAppSessionStoreWithDB: %v", err)
 	}
 	defer container.Close()
 
-	db, err := sql.Open("sqlite3", dsn)
-	if err != nil {
-		t.Fatalf("open whatsapp.db: %v", err)
-	}
-	defer db.Close()
-
-	var journalMode string
-	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
-		t.Fatalf("PRAGMA journal_mode: %v", err)
-	}
-	if !strings.EqualFold(journalMode, "wal") {
-		t.Fatalf("whatsapp.db journal_mode = %q, want wal", journalMode)
-	}
-
+	// Verify connection-scoped pragmas directly on the production *sql.DB handle.
 	var busyTimeout int
-	if err := db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
-		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	if err := prodDB.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout on prod handle: %v", err)
 	}
 	if busyTimeout != sqliteBusyTimeoutMS {
 		t.Fatalf("whatsapp.db busy_timeout = %d, want %d", busyTimeout, sqliteBusyTimeoutMS)
 	}
 
 	var foreignKeys int
-	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
-		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	if err := prodDB.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		t.Fatalf("PRAGMA foreign_keys on prod handle: %v", err)
 	}
 	if foreignKeys != 1 {
 		t.Fatalf("whatsapp.db foreign_keys = %d, want 1", foreignKeys)
+	}
+
+	// Verify persistent WAL mode through a plain unconfigured connection (no DSN pragmas).
+	plainDB, err := sql.Open("sqlite3", filepath.Join(dir, "whatsapp.db"))
+	if err != nil {
+		t.Fatalf("open plain whatsapp.db: %v", err)
+	}
+	defer plainDB.Close()
+
+	var journalMode string
+	if err := plainDB.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode on plain handle: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("whatsapp.db journal_mode = %q, want wal", journalMode)
 	}
 }
