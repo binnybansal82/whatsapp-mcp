@@ -117,9 +117,15 @@ HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown")"
 BUILD_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "verify-dev")"
 printf 'head_sha=%s\nbuild_commit=%s\nrun_id=%s\n' "$HEAD_SHA" "$BUILD_COMMIT" "$RUN_ID" > "$EVIDENCE_DIR/revision.txt"
 
+# Resolve Go cache and module paths before switching subprocesses to synthetic HOME.
+GO_GOCACHE="$(go env GOCACHE)"
+GO_GOMODCACHE="$(go env GOMODCACHE)"
+GO_GOPATH="$(go env GOPATH)"
+
 # 1. Build the real whatsapp-bridge binary with buildCommit injected.
 (
   cd "$REPO_ROOT/whatsapp-bridge"
+  unset GOFLAGS
   CGO_ENABLED=1 go build -ldflags "-X main.buildCommit=${BUILD_COMMIT}" -o "$SCRATCH/whatsapp-bridge" .
 )
 
@@ -184,6 +190,14 @@ GO_RC=0
 GO_TEST_PATTERN='^(TestNewMessageStoreEnablesWALAndBusyTimeout|TestConcurrentReadTransactionDoesNotBlockWrites|TestRetrySQLiteBusy|TestStoreMessageRetriesRealSQLiteBusy|TestHandleMessageAndHistorySyncStoreContacts|TestStoreMessageVCardUpgradeAndProtection|TestBackfillVCardRefusesLockedChat|TestBackfillVCardAuthAndValidation|TestStartRESTServerEphemeralPortAndOfflineStatus|TestOfflineNilClientGuardsDoNotPanic)$'
 (
   cd "$REPO_ROOT/whatsapp-bridge"
+  unset GOFLAGS WHATSAPP_MESSAGES_DB_PATH WHATSAPP_BRIDGE_ENV WHATSAPP_API_BASE_URL WHATSAPP_PORT BRIDGE_TOKEN_MODE
+  export HOME="$SCRATCH/home"
+  export WHATSAPP_STORE_DIR="$SCRATCH/store"
+  export WHATSAPP_OFFLINE=1
+  export BRIDGE_TOKEN="$SYNTHETIC_TOKEN"
+  export GOCACHE="$GO_GOCACHE"
+  export GOMODCACHE="$GO_GOMODCACHE"
+  export GOPATH="$GO_GOPATH"
   CGO_ENABLED=1 go test -count=1 -race -json -run "$GO_TEST_PATTERN" ./...
 ) > "$GO_JSON" || GO_RC=$?
 

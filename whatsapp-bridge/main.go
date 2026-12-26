@@ -104,8 +104,10 @@ func isSQLiteBusyError(err error) bool {
 		strings.Contains(msg, "sqlite_locked")
 }
 
+var sqliteBusySleep = time.Sleep
+
 func retrySQLiteBusy(op func() error) error {
-	return retrySQLiteBusyWith(op, sqliteBusyMaxAttempts, sqliteBusyBaseDelay, sqliteBusyMaxDelay, time.Sleep)
+	return retrySQLiteBusyWith(op, sqliteBusyMaxAttempts, sqliteBusyBaseDelay, sqliteBusyMaxDelay, sqliteBusySleep)
 }
 
 func retrySQLiteBusyWith(op func() error, maxAttempts int, baseDelay, maxDelay time.Duration, sleep func(time.Duration)) error {
@@ -1973,26 +1975,32 @@ func main() {
 
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
-	// Start REST API server
+	// Start REST API server. In production (non-offline) mode, keep WhatsApp
+	// event ingestion running even if the REST listener fails to bind.
 	srv, _, err := startRESTServer(client, messageStore, port)
 	if err != nil {
-		logger.Errorf("Failed to start REST API server: %v", err)
-		return
+		logger.Errorf("Failed to start REST API server on 127.0.0.1:%d (WhatsApp ingestion will continue): %v", port, err)
 	}
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
 	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
 
-	fmt.Println("REST server is running. Press Ctrl+C to disconnect and exit.")
+	if srv != nil {
+		fmt.Println("REST server is running. Press Ctrl+C to disconnect and exit.")
+	} else {
+		fmt.Println("WhatsApp client is running without REST server. Press Ctrl+C to disconnect and exit.")
+	}
 
 	// Wait for termination signal
 	<-exitChan
 
 	fmt.Println("Disconnecting...")
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
-	_ = srv.Shutdown(shutdownCtx)
+	if srv != nil {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}
 	// Disconnect client
 	client.Disconnect()
 }

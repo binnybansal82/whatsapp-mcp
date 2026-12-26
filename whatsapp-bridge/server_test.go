@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -181,17 +183,43 @@ func TestStoreMessageRetriesRealSQLiteBusy(t *testing.T) {
 		t.Fatalf("expected SQLITE_BUSY from probe while holder holds lock, got %v", probeErr)
 	}
 
+	busyObserved := make(chan struct{})
+	lockReleased := make(chan struct{})
+	var busyOnce sync.Once
+	var retrySleeps atomic.Int32
+
+	prevSleep := sqliteBusySleep
+	sqliteBusySleep = func(d time.Duration) {
+		retrySleeps.Add(1)
+		busyOnce.Do(func() { close(busyObserved) })
+		select {
+		case <-lockReleased:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	defer func() {
+		sqliteBusySleep = prevSleep
+	}()
+
 	writeDone := make(chan error, 1)
 	go func() {
 		writeDone <- store.StoreMessage("m-busy-retry", chatJID, "15550100555", "retried-after-busy", ts, false, "", "", "", nil, nil, nil, 0)
 	}()
 
-	// Hold the lock longer than store.db's 5ms busy_timeout so StoreMessage must hit
-	// SQLITE_BUSY at least once and succeed via retrySQLiteBusy backoff.
-	time.Sleep(50 * time.Millisecond)
+	// Wait until StoreMessage genuinely encounters SQLITE_BUSY and enters
+	// retrySQLiteBusy backoff before releasing the holder lock.
+	select {
+	case <-busyObserved:
+	case err := <-writeDone:
+		t.Fatalf("StoreMessage returned before SQLITE_BUSY contention was observed (err=%v)", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StoreMessage to encounter SQLITE_BUSY")
+	}
+
 	if _, err := holderConn.ExecContext(context.Background(), "COMMIT"); err != nil {
 		t.Fatalf("holder COMMIT: %v", err)
 	}
+	close(lockReleased)
 
 	select {
 	case err := <-writeDone:
@@ -200,6 +228,10 @@ func TestStoreMessageRetriesRealSQLiteBusy(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for StoreMessage to retry after lock release")
+	}
+
+	if got := retrySleeps.Load(); got < 1 {
+		t.Fatalf("retrySleeps = %d, want >= 1", got)
 	}
 
 	// Independently verify the committed row from a fresh connection.

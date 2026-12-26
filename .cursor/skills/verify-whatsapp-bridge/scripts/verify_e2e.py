@@ -10,6 +10,7 @@ failure, unexpected success, or missing required test.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import io
 import json
@@ -37,6 +38,9 @@ REQUIRED_GO_TESTS = frozenset({
     "TestNewMessageStoreEnablesWALAndBusyTimeout",
     "TestConcurrentReadTransactionDoesNotBlockWrites",
     "TestRetrySQLiteBusy",
+    "TestRetrySQLiteBusy/retries_transient_lock_errors_and_succeeds_once_cleared",
+    "TestRetrySQLiteBusy/returns_last_error_when_retries_exhausted",
+    "TestRetrySQLiteBusy/fails_immediately_on_non-lock_errors",
     "TestStoreMessageRetriesRealSQLiteBusy",
     "TestHandleMessageAndHistorySyncStoreContacts",
     "TestStoreMessageVCardUpgradeAndProtection",
@@ -142,8 +146,11 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
 
     alice_jid = "15550100101@s.whatsapp.net"
     bob_jid = "15550100202@s.whatsapp.net"
+    unlocked_vault_jid = "15550100303@s.whatsapp.net"
     group_jid = "120363000000009999@g.us"
     locked_jid = "15550100999@s.whatsapp.net"
+    shared_vault_token = "VAULT_FILTER_TOKEN_7741"
+    unlocked_sentinel = "UNLOCKED_CONTROL_7741"
     locked_sentinel = "LOCKED_SECRET_SENTINEL_7741"
     vcard_content = "[Contact] Alice Example | Tel: +1 555-010-0101 | Email: alice@example.com"
 
@@ -154,6 +161,7 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
         chats = [
             (alice_jid, "Alice Synthetic", t_latest, 0),
             (bob_jid, "Bob Synthetic", t_mid, 0),
+            (unlocked_vault_jid, "Unlocked Vault Control", t_mid, 0),
             (group_jid, "Synthetic Padel Group", t_recent, 0),
             (locked_jid, "Locked Vault Contact", t_latest, 1),
         ]
@@ -165,12 +173,14 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
             ("msg-a1", alice_jid, "15550100101", "Earlier ping from Alice", t_old, 0, "", "", "", None, None, None, 0),
             ("msg-a2", alice_jid, "self-user", "Reply from me to Alice", t_mid, 1, "", "", "", None, None, None, 0),
             ("msg-a3", alice_jid, "15550100101", "Follow up question from Alice", t_latest, 0, "", "", "", None, None, None, 0),
+            ("msg-a-vault-ctrl", alice_jid, "15550100101", f"Public control {shared_vault_token} {unlocked_sentinel}", t_recent, 0, "", "", "", None, None, None, 0),
             ("msg-vcard", alice_jid, "15550100101", vcard_content, t_recent, 0, "vcard", "", "", None, None, None, 0),
             ("msg-media", alice_jid, "15550100101", "Cached file caption", t_recent, 0, "document", "cached_note.txt", "", None, None, None, 0),
             ("msg-b1", bob_jid, "15550100202", "Hello from Bob", t_mid, 0, "", "", "", None, None, None, 0),
             ("msg-g1", group_jid, "self-user", "Count me in for padel", t_mid, 1, "", "", "", None, None, None, 0),
             ("msg-g2", group_jid, "15550100202", "Court booked at 7pm", t_recent, 0, "", "", "", None, None, None, 0),
-            ("msg-lock1", locked_jid, "15550100999", f"Private note {locked_sentinel}", t_latest, 0, "", "", "", None, None, None, 0),
+            ("msg-g-locksender", group_jid, locked_jid, "Group update from locked contact", t_recent, 0, "", "", "", None, None, None, 0),
+            ("msg-lock1", locked_jid, "15550100999", f"Private note {shared_vault_token} {locked_sentinel}", t_latest, 0, "", "", "", None, None, None, 0),
         ]
         conn.executemany(
             """INSERT OR REPLACE INTO messages
@@ -190,8 +200,11 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
     return {
         "alice_jid": alice_jid,
         "bob_jid": bob_jid,
+        "unlocked_vault_jid": unlocked_vault_jid,
         "group_jid": group_jid,
         "locked_jid": locked_jid,
+        "shared_vault_token": shared_vault_token,
+        "unlocked_sentinel": unlocked_sentinel,
         "locked_sentinel": locked_sentinel,
         "vcard_content": vcard_content,
         "cached_file": str(cached_file.resolve()),
@@ -437,26 +450,40 @@ class BridgeVerificationTests(unittest.TestCase):
         self.assertFalse(item["stored"])
         self.assertEqual(item["error"], "chat is locked")
 
-        # Broad Python MCP read paths exclude locked chats while keeping unlocked chats.
-        listed_jids = {c.jid for c in WA_MOD.list_chats(limit=50)}
+        # Broad Python MCP read paths exclude locked chats while returning unlocked controls.
+        # Capture stdout so a swallowed sqlite3.Error ("Database error: ...") can never pass as exclusion.
+        stdout_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf):
+            listed_jids = {c.jid for c in WA_MOD.list_chats(limit=50)}
+            broad_msgs = WA_MOD.list_messages(query=self.seed["shared_vault_token"], include_context=False)
+            searched = WA_MOD.search_contacts("Vault")
+            contact_chats = WA_MOD.get_contact_chats(locked_jid)
+            ctx_jids = {c["jid"] for c in WA_MOD.get_chats_with_context(limit=50)}
+            explicit = WA_MOD.list_messages(chat_jid=locked_jid, include_context=False)
+
+        captured_stdout = stdout_buf.getvalue()
+        self.assertNotIn("Database error:", captured_stdout, f"MCP swallowed sqlite3.Error: {captured_stdout!r}")
+
         self.assertIn(self.seed["alice_jid"], listed_jids)
         self.assertNotIn(locked_jid, listed_jids)
 
-        broad_msgs = WA_MOD.list_messages(query=sentinel, include_context=False)
+        self.assertIsInstance(broad_msgs, str)
+        self.assertIn(self.seed["unlocked_sentinel"], broad_msgs)
         self.assertNotIn(sentinel, broad_msgs)
 
-        searched = WA_MOD.search_contacts("Locked Vault")
-        self.assertEqual(searched, [])
+        searched_jids = {c.jid for c in searched}
+        self.assertIn(self.seed["unlocked_vault_jid"], searched_jids)
+        self.assertNotIn(locked_jid, searched_jids)
 
-        contact_chats = WA_MOD.get_contact_chats(locked_jid)
-        self.assertEqual(contact_chats, [])
+        contact_chat_jids = {c.jid for c in contact_chats}
+        self.assertIn(self.seed["group_jid"], contact_chat_jids)
+        self.assertNotIn(locked_jid, contact_chat_jids)
 
-        ctx_jids = {c["jid"] for c in WA_MOD.get_chats_with_context(limit=50)}
         self.assertIn(self.seed["alice_jid"], ctx_jids)
         self.assertNotIn(locked_jid, ctx_jids)
 
         # Explicit single-chat lookup in list_messages currently returns the chat per whatsapp.py.
-        explicit = WA_MOD.list_messages(chat_jid=locked_jid, include_context=False)
+        self.assertIsInstance(explicit, str)
         self.assertIn(sentinel, explicit)
 
 
@@ -526,7 +553,7 @@ def _convert_go_json_to_junit(json_path: str, txt_out: str, xml_out: str) -> int
     records: list[dict] = []
     outputs: dict[str, list[str]] = {}
     all_lines: list[str] = []
-    passed_top_level: set[str] = set()
+    passed_tests: set[str] = set()
     for raw in pathlib.Path(json_path).read_text(encoding="utf-8").splitlines():
         if not raw.strip():
             continue
@@ -547,15 +574,15 @@ def _convert_go_json_to_junit(json_path: str, txt_out: str, xml_out: str) -> int
                     "detail": "".join(outputs.get(test, [])),
                 }
             )
-            if action == "pass" and "/" not in test:
-                passed_top_level.add(test)
+            if action == "pass":
+                passed_tests.add(test)
     pathlib.Path(txt_out).write_text("".join(all_lines), encoding="utf-8")
     _write_junit(pathlib.Path(xml_out), "whatsapp-bridge-go-wal", records)
     non_pass = sum(1 for r in records if r["status"] != "pass")
-    missing = sorted(REQUIRED_GO_TESTS - passed_top_level)
+    missing = sorted(REQUIRED_GO_TESTS - passed_tests)
     if non_pass > 0 or missing:
         print(
-            f"FAIL-CLOSED Go suite: passed_top_level={len(passed_top_level)} non_pass={non_pass} missing={missing}",
+            f"FAIL-CLOSED Go suite: passed_tests={len(passed_tests)} non_pass={non_pass} missing={missing}",
             file=sys.stderr,
         )
         return 1
