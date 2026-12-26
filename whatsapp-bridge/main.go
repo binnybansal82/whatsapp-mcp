@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/rand"
 	"mime/quotedprintable"
+	"net"
 	"net/http"
 	neturl "net/url"
 	"os"
@@ -496,7 +497,7 @@ type SendMessageRequest struct {
 
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
-	if !client.IsConnected() {
+	if client == nil || !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
 
@@ -1379,6 +1380,10 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		MediaType:     waMediaType,
 	}
 
+	if client == nil || !client.IsConnected() {
+		return false, "", "", "", fmt.Errorf("not connected to WhatsApp")
+	}
+
 	// Download the media using whatsmeow client
 	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
@@ -1466,10 +1471,12 @@ func parseProbablySenderJID(raw, chatJID string) types.JID {
 	return types.EmptyJID
 }
 
-// Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+// newRESTMux builds the HTTP handler mux for the bridge REST API.
+func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.ServeMux {
+	mux := http.NewServeMux()
+
 	// Handler for sending messages
-	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1518,7 +1525,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for downloading media
-	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1572,13 +1579,13 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Handler for lightweight liveness/session status — used by CoS watchdog
-	http.HandleFunc("/api/status", newStatusHandler(client))
+	mux.HandleFunc("/api/status", newStatusHandler(client))
 
 	// Ask the linked primary phone for the original message proto (caption),
 	// then return ImageMessage/VideoMessage/DocumentMessage.GetCaption().
 	// This sends a peer-data request to Binny's own device only — it does not
 	// send a chat message to the contact.
-	http.HandleFunc("/api/refetch-caption", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/refetch-caption", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -1614,7 +1621,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 				results[i].Error = "chat_jid and message_id are required"
 				continue
 			}
-			if !client.IsConnected() || !client.IsLoggedIn() {
+			if client == nil || !client.IsConnected() || !client.IsLoggedIn() {
 				results[i].Error = "client not connected"
 				continue
 			}
@@ -1668,7 +1675,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 				break
 			}
 		}
-		if needFallback && client.IsConnected() && client.IsLoggedIn() {
+		if needFallback && client != nil && client.IsConnected() && client.IsLoggedIn() {
 			for chatStr, chatJID := range chatsToFallback {
 				stillNeed := false
 				for i, item := range req.Messages {
@@ -1738,22 +1745,35 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 	})
 
 	// Backfill previously dropped or name-only WhatsApp contact cards.
-	http.HandleFunc("/api/backfill-vcard", newBackfillVCardHandler(
+	mux.HandleFunc("/api/backfill-vcard", newBackfillVCardHandler(
 		whatsmeowBackfillClient{client: client},
 		messageStore,
 		defaultBackfillVCardConfig(),
 	))
 
-	// Start the server
+	return mux
+}
+
+// Start a REST API server to expose the WhatsApp client functionality.
+// Port 0 binds an OS-assigned ephemeral loopback port (127.0.0.1:0).
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) (*http.Server, net.Listener, error) {
+	mux := newRESTMux(client, messageStore)
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
-	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
+	ln, err := net.Listen("tcp", serverAddr)
+	if err != nil {
+		return nil, nil, err
+	}
+	srv := &http.Server{Handler: mux}
+	fmt.Printf("REST API server listening on http://%s\n", ln.Addr().String())
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
+
+	return srv, ln, nil
 }
 
 var storeDir = "store"
@@ -1764,7 +1784,7 @@ func main() {
 	}
 	port := 8080
 	if v := os.Getenv("WHATSAPP_PORT"); v != "" {
-		if p, err := fmt.Sscanf(v, "%d", &port); p != 1 || err != nil {
+		if p, err := fmt.Sscanf(v, "%d", &port); p != 1 || err != nil || port < 0 {
 			port = 8080
 		}
 	}
@@ -1772,6 +1792,31 @@ func main() {
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
+
+	if os.Getenv("WHATSAPP_OFFLINE") == "1" || strings.EqualFold(os.Getenv("WHATSAPP_OFFLINE"), "true") {
+		messageStore, err := NewMessageStore()
+		if err != nil {
+			logger.Errorf("Failed to initialize message store: %v", err)
+			os.Exit(1)
+		}
+		defer messageStore.Close()
+
+		srv, ln, err := startRESTServer(nil, messageStore, port)
+		if err != nil {
+			logger.Errorf("Failed to start REST API server: %v", err)
+			os.Exit(1)
+		}
+
+		exitChan := make(chan os.Signal, 1)
+		signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
+		fmt.Printf("Offline REST server is running on http://%s. Press Ctrl+C to exit.\n", ln.Addr().String())
+		<-exitChan
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		return
+	}
 
 	// Create database connection for storing session data
 	dbLog := waLog.Stdout("Database", "INFO", true)
@@ -1929,7 +1974,11 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, port)
+	srv, _, err := startRESTServer(client, messageStore, port)
+	if err != nil {
+		logger.Errorf("Failed to start REST API server: %v", err)
+		return
+	}
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1941,6 +1990,9 @@ func main() {
 	<-exitChan
 
 	fmt.Println("Disconnecting...")
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	_ = srv.Shutdown(shutdownCtx)
 	// Disconnect client
 	client.Disconnect()
 }

@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+
+# Pick a Python 3 interpreter (prefer 3.12/3.11 if present, else python3).
+PYTHON_BIN=""
+for candidate in python3.12 python3.11 python3; do
+  if command -v "$candidate" >/dev/null 2>&1; then
+    PYTHON_BIN="$(command -v "$candidate")"
+    break
+  fi
+done
+if [ -z "$PYTHON_BIN" ]; then
+  echo "ERROR: python3 is required for verification" >&2
+  exit 1
+fi
+if ! command -v go >/dev/null 2>&1; then
+  echo "ERROR: go is required for verification" >&2
+  exit 1
+fi
+
+RUN_ID="run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+EVIDENCE_DIR="${WHATSAPP_VERIFY_EVIDENCE_DIR:-$REPO_ROOT/.verify-evidence/$RUN_ID}"
+mkdir -p "$EVIDENCE_DIR"
+EVIDENCE_DIR="$(cd "$EVIDENCE_DIR" && pwd)"
+
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/whatsapp-bridge-verify.XXXXXX")"
+SCRATCH="$(cd "$SCRATCH" && pwd)"
+mkdir -p "$SCRATCH/home" "$SCRATCH/store"
+
+# Hard isolation guard before starting anything.
+case "$SCRATCH" in
+  "$REPO_ROOT"*|*"Library/Application Support/binny-whatsapp"*)
+    echo "ERROR: scratch dir must be outside repo and live app support: $SCRATCH" >&2
+    exit 1
+    ;;
+esac
+
+BRIDGE_PID=""
+BRIDGE_LOG="$SCRATCH/bridge.log"
+EXIT_STATUS=0
+
+cleanup() {
+  local rc=$?
+  if [ -n "$BRIDGE_PID" ]; then
+    if kill -0 "$BRIDGE_PID" 2>/dev/null; then
+      kill -TERM "$BRIDGE_PID" 2>/dev/null || true
+      local waited=0
+      while kill -0 "$BRIDGE_PID" 2>/dev/null && [ "$waited" -lt 50 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+      done
+      if kill -0 "$BRIDGE_PID" 2>/dev/null; then
+        kill -KILL "$BRIDGE_PID" 2>/dev/null || true
+        sleep 0.1
+      fi
+    fi
+    wait "$BRIDGE_PID" 2>/dev/null || true
+    if kill -0 "$BRIDGE_PID" 2>/dev/null; then
+      echo "ERROR: failed to stop bridge PID $BRIDGE_PID" >&2
+      rc=1
+    fi
+  fi
+  if [ -f "$BRIDGE_LOG" ]; then
+    cp "$BRIDGE_LOG" "$EVIDENCE_DIR/bridge.log" 2>/dev/null || true
+  fi
+  rm -rf "$SCRATCH"
+  # Fail closed if evidence was lost or missing on a passing run.
+  if [ "$rc" -eq 0 ]; then
+    for req in revision.txt bridge.log status.json db-pragmas.txt e2e-unittest.txt e2e-junit.xml go-wal-test.txt go-wal-junit.xml; do
+      if [ ! -s "$EVIDENCE_DIR/$req" ]; then
+        echo "ERROR: required evidence file missing or empty after cleanup: $EVIDENCE_DIR/$req" >&2
+        rc=1
+      fi
+    done
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+
+HEAD_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown")"
+BUILD_COMMIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "verify-dev")"
+printf 'head_sha=%s\nbuild_commit=%s\nrun_id=%s\n' "$HEAD_SHA" "$BUILD_COMMIT" "$RUN_ID" > "$EVIDENCE_DIR/revision.txt"
+
+# 1. Build the real whatsapp-bridge binary with buildCommit injected.
+(
+  cd "$REPO_ROOT/whatsapp-bridge"
+  CGO_ENABLED=1 go build -ldflags "-X main.buildCommit=${BUILD_COMMIT}" -o "$SCRATCH/whatsapp-bridge" .
+)
+
+# 2. Launch the real bridge in isolated offline mode on an ephemeral loopback port.
+SYNTHETIC_TOKEN="verify-token-${RUN_ID}"
+SYNTHETIC_BRIDGE_ENV="$SCRATCH/bridge.env"
+printf 'BRIDGE_TOKEN=%s\n' "$SYNTHETIC_TOKEN" > "$SYNTHETIC_BRIDGE_ENV"
+chmod 600 "$SYNTHETIC_BRIDGE_ENV"
+
+(
+  export HOME="$SCRATCH/home"
+  export WHATSAPP_STORE_DIR="$SCRATCH/store"
+  export WHATSAPP_PORT=0
+  export WHATSAPP_OFFLINE=1
+  export BRIDGE_TOKEN="$SYNTHETIC_TOKEN"
+  export BRIDGE_TOKEN_MODE="enforce"
+  exec "$SCRATCH/whatsapp-bridge"
+) >"$BRIDGE_LOG" 2>&1 &
+BRIDGE_PID=$!
+
+# 3. Condition-wait for the bound ephemeral loopback URL in bridge.log (no fixed sleep).
+LISTEN_URL=""
+for _ in $(seq 1 100); do
+  if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+    echo "ERROR: whatsapp-bridge exited early during startup:" >&2
+    cat "$BRIDGE_LOG" >&2 || true
+    exit 1
+  fi
+  if [ -f "$BRIDGE_LOG" ]; then
+    LISTEN_URL="$(sed -n 's/.*REST API server listening on \(http:\/\/127\.0\.0\.1:[0-9][0-9]*\).*/\1/p' "$BRIDGE_LOG" | head -n 1)"
+    if [ -n "$LISTEN_URL" ]; then
+      break
+    fi
+  fi
+  sleep 0.1
+done
+
+if [ -z "$LISTEN_URL" ]; then
+  echo "ERROR: timed out waiting for whatsapp-bridge to report listening URL" >&2
+  cat "$BRIDGE_LOG" >&2 || true
+  exit 1
+fi
+
+# 4. Run Python E2E verification suite (drives live HTTP bridge + SQLite WAL + whatsapp.py).
+HOME="$SCRATCH/home" \
+VERIFY_SCRATCH_DIR="$SCRATCH" \
+VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR" \
+VERIFY_REPO_ROOT="$REPO_ROOT" \
+VERIFY_BASE_URL="$LISTEN_URL" \
+VERIFY_EXPECTED_COMMIT="$BUILD_COMMIT" \
+VERIFY_BRIDGE_PID="$BRIDGE_PID" \
+WHATSAPP_STORE_DIR="$SCRATCH/store" \
+WHATSAPP_MESSAGES_DB_PATH="$SCRATCH/store/messages.db" \
+WHATSAPP_API_BASE_URL="${LISTEN_URL}/api" \
+WHATSAPP_BRIDGE_ENV="$SYNTHETIC_BRIDGE_ENV" \
+BRIDGE_TOKEN="$SYNTHETIC_TOKEN" \
+"$PYTHON_BIN" "$SCRIPT_DIR/verify_e2e.py" || EXIT_STATUS=$?
+
+# 5. Run Go WAL/busy-retry/server race verification and write native text + JUnit XML reports.
+GO_JSON="$SCRATCH/go-wal.json"
+GO_RC=0
+(
+  cd "$REPO_ROOT/whatsapp-bridge"
+  CGO_ENABLED=1 go test -count=1 -race -json \
+    -run '^(TestNewMessageStoreEnablesWALAndBusyTimeout|TestConcurrentReadTransactionDoesNotBlockWrites|TestRetrySQLiteBusy|TestStartRESTServerEphemeralPortAndOfflineStatus|TestOfflineNilClientGuardsDoNotPanic)$' \
+    ./...
+) > "$GO_JSON" || GO_RC=$?
+
+"$PYTHON_BIN" "$SCRIPT_DIR/verify_e2e.py" --go-json-to-junit "$GO_JSON" "$EVIDENCE_DIR/go-wal-test.txt" "$EVIDENCE_DIR/go-wal-junit.xml" || GO_RC=1
+if [ "$GO_RC" -ne 0 ]; then
+  EXIT_STATUS=1
+fi
+
+echo "Verification finished (exit=$EXIT_STATUS). Evidence: $EVIDENCE_DIR"
+exit "$EXIT_STATUS"
