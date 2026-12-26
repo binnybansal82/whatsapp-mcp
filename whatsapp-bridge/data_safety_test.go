@@ -1,0 +1,540 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestMigrateLidJIDAtomicAndLockPreserving(t *testing.T) {
+	origStoreDir := storeDir
+	storeDir = t.TempDir()
+	t.Cleanup(func() { storeDir = origStoreDir })
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	lidJID := "999000111222@lid"
+	pnJID := "15550100777@s.whatsapp.net"
+	older := time.Unix(1700000100, 0).UTC()
+	newer := time.Unix(1700000200, 0).UTC()
+
+	// Seed target PN chat (unlocked, older) with a blank-content media row for overlapping ID.
+	if err := store.StoreChat(pnJID, "Target Contact", older); err != nil {
+		t.Fatalf("StoreChat pn: %v", err)
+	}
+	if err := store.StoreMessage("m-shared", pnJID, "15550100777", "", older, false, "image", "img.jpg", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage pn: %v", err)
+	}
+
+	// Seed @lid chat (locked, newer) with the caption for m-shared plus a second unique message.
+	if err := store.StoreChat(lidJID, "LID Contact", newer); err != nil {
+		t.Fatalf("StoreChat lid: %v", err)
+	}
+	if err := store.SetChatLocked(lidJID, true); err != nil {
+		t.Fatalf("SetChatLocked lid: %v", err)
+	}
+	if err := store.StoreMessage("m-shared", lidJID, "999000111222", "caption from lid", older, false, "image", "img.jpg", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage lid shared: %v", err)
+	}
+	if err := store.StoreMessage("m-lid-only", lidJID, "999000111222", "only on lid", newer, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage lid only: %v", err)
+	}
+
+	// Inject a real SQLite failure right at the final DELETE step so every prior
+	// copy/update statement runs inside the transaction before aborting.
+	_, err = store.db.Exec(`
+		CREATE TRIGGER fail_lid_chat_delete
+		BEFORE DELETE ON chats
+		WHEN OLD.jid LIKE '%@lid'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated mid-migration failure');
+		END;
+	`)
+	if err != nil {
+		t.Fatalf("create abort trigger: %v", err)
+	}
+
+	err = store.MigrateLidJID(lidJID, pnJID)
+	if err == nil || !strings.Contains(err.Error(), "simulated mid-migration failure") {
+		t.Fatalf("MigrateLidJID error = %v, want simulated mid-migration failure", err)
+	}
+
+	// Verify full rollback: @lid chat and messages intact; pnJID untouched.
+	var lidCount, lidMsgCount, pnMsgCount int
+	var pnLocked, lidLocked bool
+	var pnSharedContent string
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM chats WHERE jid = ?", lidJID).Scan(&lidCount); err != nil {
+		t.Fatalf("query lid chat: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM messages WHERE chat_jid = ?", lidJID).Scan(&lidMsgCount); err != nil {
+		t.Fatalf("query lid msgs: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM messages WHERE chat_jid = ?", pnJID).Scan(&pnMsgCount); err != nil {
+		t.Fatalf("query pn msgs: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT locked FROM chats WHERE jid = ?", pnJID).Scan(&pnLocked); err != nil {
+		t.Fatalf("query pn locked: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT locked FROM chats WHERE jid = ?", lidJID).Scan(&lidLocked); err != nil {
+		t.Fatalf("query lid locked: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT content FROM messages WHERE id = 'm-shared' AND chat_jid = ?", pnJID).Scan(&pnSharedContent); err != nil {
+		t.Fatalf("query pn shared content: %v", err)
+	}
+	if lidCount != 1 || lidMsgCount != 2 || !lidLocked {
+		t.Fatalf("rollback failed for @lid: chatCount=%d msgCount=%d locked=%v, want 1, 2, true", lidCount, lidMsgCount, lidLocked)
+	}
+	if pnMsgCount != 1 || pnLocked || pnSharedContent != "" {
+		t.Fatalf("rollback leaked partial writes to pnJID: msgCount=%d locked=%v content=%q, want 1, false, \"\"", pnMsgCount, pnLocked, pnSharedContent)
+	}
+
+	// Drop trigger and run clean migration.
+	if _, err := store.db.Exec(`DROP TRIGGER fail_lid_chat_delete`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if err := store.MigrateLidJID(lidJID, pnJID); err != nil {
+		t.Fatalf("MigrateLidJID after trigger drop: %v", err)
+	}
+
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM chats WHERE jid = ?", lidJID).Scan(&lidCount); err != nil {
+		t.Fatalf("query lid chat post-migration: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM messages WHERE chat_jid = ?", lidJID).Scan(&lidMsgCount); err != nil {
+		t.Fatalf("query lid msgs post-migration: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM messages WHERE chat_jid = ?", pnJID).Scan(&pnMsgCount); err != nil {
+		t.Fatalf("query pn msgs post-migration: %v", err)
+	}
+	var pnLastTime time.Time
+	if err := store.db.QueryRow("SELECT locked, last_message_time FROM chats WHERE jid = ?", pnJID).Scan(&pnLocked, &pnLastTime); err != nil {
+		t.Fatalf("query pn chat post-migration: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT content FROM messages WHERE id = 'm-shared' AND chat_jid = ?", pnJID).Scan(&pnSharedContent); err != nil {
+		t.Fatalf("query pn shared content post-migration: %v", err)
+	}
+
+	if lidCount != 0 || lidMsgCount != 0 {
+		t.Fatalf("@lid records not cleaned up: chatCount=%d msgCount=%d", lidCount, lidMsgCount)
+	}
+	if pnMsgCount != 2 || !pnLocked || pnSharedContent != "caption from lid" {
+		t.Fatalf("post-migration pn state wrong: msgCount=%d locked=%v content=%q", pnMsgCount, pnLocked, pnSharedContent)
+	}
+	if !pnLastTime.Equal(newer) {
+		t.Fatalf("post-migration last_message_time = %v, want %v", pnLastTime, newer)
+	}
+
+	// Self-migration guard must be a safe no-op.
+	if err := store.MigrateLidJID(pnJID, pnJID); err != nil {
+		t.Fatalf("self MigrateLidJID: %v", err)
+	}
+	if err := store.db.QueryRow("SELECT COUNT(*) FROM messages WHERE chat_jid = ?", pnJID).Scan(&pnMsgCount); err != nil {
+		t.Fatalf("query pn msgs after self-migration: %v", err)
+	}
+	if pnMsgCount != 2 {
+		t.Fatalf("self-migration modified pnJID messages: got %d, want 2", pnMsgCount)
+	}
+
+	// Stricter lock also preserved when target PN is locked and @lid is unlocked.
+	lid2 := "999000333444@lid"
+	pn2 := "15550100888@s.whatsapp.net"
+	if err := store.StoreChat(pn2, "Locked Target", older); err != nil {
+		t.Fatalf("StoreChat pn2: %v", err)
+	}
+	if err := store.SetChatLocked(pn2, true); err != nil {
+		t.Fatalf("SetChatLocked pn2: %v", err)
+	}
+	if err := store.StoreChat(lid2, "Unlocked LID", newer); err != nil {
+		t.Fatalf("StoreChat lid2: %v", err)
+	}
+	if err := store.StoreMessage("m-lid2", lid2, "999000333444", "from unlocked lid", newer, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage lid2: %v", err)
+	}
+	if err := store.MigrateLidJID(lid2, pn2); err != nil {
+		t.Fatalf("MigrateLidJID lid2->pn2: %v", err)
+	}
+	var pn2Locked bool
+	if err := store.db.QueryRow("SELECT locked FROM chats WHERE jid = ?", pn2).Scan(&pn2Locked); err != nil {
+		t.Fatalf("query pn2 locked: %v", err)
+	}
+	if !pn2Locked {
+		t.Fatalf("pn2 lock lost after merging unlocked @lid")
+	}
+}
+
+type fakeSendClient struct {
+	connected  bool
+	selfUser   string
+	lidToPN    map[string]types.JID
+	nextResp   whatsmeow.SendResponse
+	uploadResp whatsmeow.UploadResponse
+	sentMsgs   []*waProto.Message
+}
+
+func (f *fakeSendClient) IsConnected() bool { return f.connected }
+
+func (f *fakeSendClient) Upload(_ context.Context, _ []byte, _ whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	return f.uploadResp, nil
+}
+
+func (f *fakeSendClient) SendMessage(_ context.Context, _ types.JID, message *waProto.Message, _ ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	f.sentMsgs = append(f.sentMsgs, message)
+	return f.nextResp, nil
+}
+
+func (f *fakeSendClient) ResolveChatJID(jid types.JID) types.JID {
+	if pn, ok := f.lidToPN[jid.String()]; ok {
+		return pn
+	}
+	return jid
+}
+
+func (f *fakeSendClient) SelfUser() string { return f.selfUser }
+
+func (f *fakeSendClient) LookupChatName(messageStore *MessageStore, jid types.JID, chatJID, sender string) string {
+	return GetChatName(nil, messageStore, jid, chatJID, nil, sender, waLog.Noop)
+}
+
+func TestSendHandlerRecordsMessageAndDeduplicatesEcho(t *testing.T) {
+	origStoreDir := storeDir
+	origToken := bridgeToken
+	origWarn := bridgeTokenWarnOnly
+	dir := t.TempDir()
+	storeDir = dir
+	bridgeToken = ""
+	bridgeTokenWarnOnly = false
+	t.Cleanup(func() {
+		storeDir = origStoreDir
+		bridgeToken = origToken
+		bridgeTokenWarnOnly = origWarn
+	})
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	pnJID := "15550100123@s.whatsapp.net"
+	lidJID := "888000111222@lid"
+	parsedPN, _ := types.ParseJID(pnJID)
+	sentTS := time.Unix(1700001234, 0).UTC()
+
+	fc := &fakeSendClient{
+		connected: true,
+		selfUser:  "15550100000",
+		lidToPN:   map[string]types.JID{lidJID: parsedPN},
+		nextResp: whatsmeow.SendResponse{
+			ID:        types.MessageID("WA-SENT-001"),
+			Timestamp: sentTS,
+		},
+	}
+
+	handler := newSendHandler(fc, store)
+
+	// Send via /api/send using @lid recipient; should resolve and store under pnJID.
+	req := httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
+		`{"recipient":"`+lidJID+`","message":"hello from api send"}`,
+	))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/send status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp SendMessageResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode /api/send: %v", err)
+	}
+	if !resp.Success {
+		t.Fatalf("expected success=true, got %+v", resp)
+	}
+
+	// Verify immediate visibility in messages.db under canonical pnJID.
+	var gotID, gotSender, gotContent string
+	var gotTS time.Time
+	var gotFromMe bool
+	if err := store.db.QueryRow(
+		`SELECT id, sender, content, timestamp, is_from_me FROM messages WHERE id = ? AND chat_jid = ?`,
+		"WA-SENT-001", pnJID,
+	).Scan(&gotID, &gotSender, &gotContent, &gotTS, &gotFromMe); err != nil {
+		t.Fatalf("read sent message from db: %v", err)
+	}
+	if gotID != "WA-SENT-001" || gotSender != "15550100000" || gotContent != "hello from api send" || !gotFromMe || !gotTS.Equal(sentTS) {
+		t.Fatalf("unexpected stored sent row: id=%q sender=%q content=%q fromMe=%v ts=%v", gotID, gotSender, gotContent, gotFromMe, gotTS)
+	}
+
+	// Simulate an echoed live event with the same WhatsApp message ID -> no duplicate row.
+	echoEvt := &events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     parsedPN,
+				Sender:   types.JID{User: "15550100000", Server: "s.whatsapp.net"},
+				IsFromMe: true,
+			},
+			ID:        "WA-SENT-001",
+			Timestamp: sentTS,
+		},
+		Message: &waProto.Message{
+			Conversation: proto.String("hello from api send"),
+		},
+	}
+	handleMessage(nil, store, echoEvt, waLog.Noop)
+
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE chat_jid = ?`, pnJID).Scan(&count); err != nil {
+		t.Fatalf("count messages: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("message count after echo = %d, want 1", count)
+	}
+
+	// Also verify media send records media metadata and caption.
+	pdfPath := filepath.Join(dir, "sample.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4 synthetic"), 0644); err != nil {
+		t.Fatalf("write sample.pdf: %v", err)
+	}
+	mediaTS := time.Unix(1700001300, 0).UTC()
+	fc.nextResp = whatsmeow.SendResponse{ID: "WA-SENT-DOC-002", Timestamp: mediaTS}
+	fc.uploadResp = whatsmeow.UploadResponse{
+		URL:           "https://mmg.whatsapp.net/v/synthetic.enc",
+		DirectPath:    "/v/synthetic.enc",
+		MediaKey:      []byte{1, 2, 3},
+		FileSHA256:    []byte{4, 5, 6},
+		FileEncSHA256: []byte{7, 8, 9},
+		FileLength:    18,
+	}
+	mediaBody, _ := json.Marshal(SendMessageRequest{
+		Recipient: pnJID,
+		Message:   "attached pdf",
+		MediaPath: pdfPath,
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewReader(mediaBody))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("media /api/send status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	var mType, mFile, mContent, mURL string
+	var mLen uint64
+	if err := store.db.QueryRow(
+		`SELECT media_type, filename, content, url, file_length FROM messages WHERE id = ? AND chat_jid = ?`,
+		"WA-SENT-DOC-002", pnJID,
+	).Scan(&mType, &mFile, &mContent, &mURL, &mLen); err != nil {
+		t.Fatalf("read sent media message: %v", err)
+	}
+	if mType != "document" || mFile != "sample.pdf" || mContent != "attached pdf" || mURL != fc.uploadResp.URL || mLen != 18 {
+		t.Fatalf("unexpected media row: type=%q file=%q content=%q url=%q len=%d", mType, mFile, mContent, mURL, mLen)
+	}
+}
+
+func runUnderRealSQLiteBusy(t *testing.T, store *MessageStore, dbPath string, writeOp func() error) {
+	t.Helper()
+	if _, err := store.db.Exec("PRAGMA busy_timeout=5"); err != nil {
+		t.Fatalf("set short busy_timeout: %v", err)
+	}
+
+	holder, err := sql.Open("sqlite3", "file:"+dbPath+"?_busy_timeout=15000")
+	if err != nil {
+		t.Fatalf("open holder: %v", err)
+	}
+	defer holder.Close()
+	holder.SetMaxOpenConns(1)
+
+	holderConn, err := holder.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("holder.Conn: %v", err)
+	}
+	defer holderConn.Close()
+
+	if _, err := holderConn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("holder BEGIN IMMEDIATE: %v", err)
+	}
+
+	busyObserved := make(chan struct{})
+	lockReleased := make(chan struct{})
+	var busyOnce sync.Once
+	store.busySleep = func(time.Duration) {
+		busyOnce.Do(func() { close(busyObserved) })
+		select {
+		case <-lockReleased:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	defer func() { store.busySleep = nil }()
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- writeOp()
+	}()
+
+	select {
+	case <-busyObserved:
+	case err := <-writeDone:
+		t.Fatalf("write returned before SQLITE_BUSY contention was observed (err=%v)", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for write to encounter SQLITE_BUSY")
+	}
+
+	if _, err := holderConn.ExecContext(context.Background(), "COMMIT"); err != nil {
+		t.Fatalf("holder COMMIT: %v", err)
+	}
+	close(lockReleased)
+
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("write under real SQLITE_BUSY failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for write to retry after lock release")
+	}
+}
+
+func TestSQLiteBusyRetryOnRemainingWrites(t *testing.T) {
+	origStoreDir := storeDir
+	dir := t.TempDir()
+	storeDir = dir
+	t.Cleanup(func() { storeDir = origStoreDir })
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	dbPath := filepath.Join(dir, "messages.db")
+	chatJID := "15550100666@s.whatsapp.net"
+	ts := time.Unix(1700000500, 0).UTC()
+	if err := store.StoreChat(chatJID, "Initial Name", ts); err != nil {
+		t.Fatalf("StoreChat: %v", err)
+	}
+	if err := store.StoreMessage("m-media-1", chatJID, "15550100666", "caption", ts, false, "image", "a.jpg", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage: %v", err)
+	}
+
+	t.Run("UpdateChatName", func(t *testing.T) {
+		runUnderRealSQLiteBusy(t, store, dbPath, func() error {
+			return store.UpdateChatName(chatJID, "Renamed After Busy")
+		})
+		var got string
+		if err := store.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&got); err != nil {
+			t.Fatalf("read name: %v", err)
+		}
+		if got != "Renamed After Busy" {
+			t.Fatalf("name = %q, want %q", got, "Renamed After Busy")
+		}
+	})
+
+	t.Run("SetChatLocked", func(t *testing.T) {
+		runUnderRealSQLiteBusy(t, store, dbPath, func() error {
+			return store.SetChatLocked(chatJID, true)
+		})
+		var locked bool
+		if err := store.db.QueryRow("SELECT locked FROM chats WHERE jid = ?", chatJID).Scan(&locked); err != nil {
+			t.Fatalf("read locked: %v", err)
+		}
+		if !locked {
+			t.Fatal("expected locked=true after busy retry")
+		}
+	})
+
+	t.Run("StoreMediaInfo", func(t *testing.T) {
+		runUnderRealSQLiteBusy(t, store, dbPath, func() error {
+			return store.StoreMediaInfo("m-media-1", chatJID, "https://example.invalid/m.enc", []byte{1}, []byte{2}, []byte{3}, 42)
+		})
+		var gotURL string
+		var gotLen uint64
+		if err := store.db.QueryRow("SELECT url, file_length FROM messages WHERE id = ? AND chat_jid = ?", "m-media-1", chatJID).Scan(&gotURL, &gotLen); err != nil {
+			t.Fatalf("read media info: %v", err)
+		}
+		if gotURL != "https://example.invalid/m.enc" || gotLen != 42 {
+			t.Fatalf("media info = (%q, %d), want (%q, 42)", gotURL, gotLen, "https://example.invalid/m.enc")
+		}
+	})
+
+	t.Run("MigrateLidJID", func(t *testing.T) {
+		lidJID := "777000111222@lid"
+		if err := store.StoreChat(lidJID, "Busy LID", ts); err != nil {
+			t.Fatalf("StoreChat lid: %v", err)
+		}
+		if err := store.StoreMessage("m-busy-lid", lidJID, "777000111222", "from busy lid", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+			t.Fatalf("StoreMessage lid: %v", err)
+		}
+		runUnderRealSQLiteBusy(t, store, dbPath, func() error {
+			return store.MigrateLidJID(lidJID, chatJID)
+		})
+		var migratedCount int
+		if err := store.db.QueryRow("SELECT COUNT(*) FROM messages WHERE id = 'm-busy-lid' AND chat_jid = ?", chatJID).Scan(&migratedCount); err != nil {
+			t.Fatalf("read migrated msg: %v", err)
+		}
+		if migratedCount != 1 {
+			t.Fatalf("migratedCount = %d, want 1", migratedCount)
+		}
+	})
+}
+
+func TestOpenWhatsAppSessionStoreEnablesWALAndBusyTimeout(t *testing.T) {
+	dir := t.TempDir()
+	dsn := whatsappSessionDBDSN(dir)
+	for _, want := range []string{"_journal_mode=WAL", "_busy_timeout=15000", "_foreign_keys=on"} {
+		if !strings.Contains(dsn, want) {
+			t.Fatalf("whatsappSessionDBDSN(%q) = %q, missing %q", dir, dsn, want)
+		}
+	}
+
+	container, err := openWhatsAppSessionStore(context.Background(), dir, waLog.Noop)
+	if err != nil {
+		t.Fatalf("openWhatsAppSessionStore: %v", err)
+	}
+	defer container.Close()
+
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		t.Fatalf("open whatsapp.db: %v", err)
+	}
+	defer db.Close()
+
+	var journalMode string
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("whatsapp.db journal_mode = %q, want wal", journalMode)
+	}
+
+	var busyTimeout int
+	if err := db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout != sqliteBusyTimeoutMS {
+		t.Fatalf("whatsapp.db busy_timeout = %d, want %d", busyTimeout, sqliteBusyTimeoutMS)
+	}
+
+	var foreignKeys int
+	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&foreignKeys); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if foreignKeys != 1 {
+		t.Fatalf("whatsapp.db foreign_keys = %d, want 1", foreignKeys)
+	}
+}
