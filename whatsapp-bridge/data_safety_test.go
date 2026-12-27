@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,9 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -208,6 +212,19 @@ func (f *fakeSendClient) ResolveChatJID(jid types.JID) types.JID {
 	return jid
 }
 
+func (f *fakeSendClient) LookupLIDForPN(pn types.JID) (types.JID, bool) {
+	pnStr := pn.String()
+	for lidStr, mappedPN := range f.lidToPN {
+		if mappedPN.String() == pnStr {
+			lid, err := types.ParseJID(lidStr)
+			if err == nil && !lid.IsEmpty() {
+				return lid, true
+			}
+		}
+	}
+	return types.JID{}, false
+}
+
 func (f *fakeSendClient) SelfUser() string { return f.selfUser }
 
 func (f *fakeSendClient) LookupChatName(messageStore *MessageStore, jid types.JID, chatJID, sender string) string {
@@ -308,7 +325,9 @@ func TestSendHandlerRecordsMessageAndDeduplicatesEcho(t *testing.T) {
 	}
 
 	// Mapping becomes known when echo arrives under latePN.
-	reconcileLidAlias(store, parsedUnmappedLID, parsedLatePN, nil, waLog.Noop)
+	if err := reconcileLidAlias(store, parsedUnmappedLID, parsedLatePN, nil, waLog.Noop); err != nil {
+		t.Fatalf("reconcileLidAlias: %v", err)
+	}
 	handleMessage(nil, store, &events.Message{
 		Info: types.MessageInfo{
 			MessageSource: types.MessageSource{
@@ -633,5 +652,398 @@ func TestOpenWhatsAppSessionStoreEnablesWALAndBusyTimeout(t *testing.T) {
 	}
 	if !strings.EqualFold(journalMode, "wal") {
 		t.Fatalf("whatsapp.db journal_mode = %q, want wal", journalMode)
+	}
+}
+
+type captureLogger struct {
+	mu       sync.Mutex
+	warnings []string
+}
+
+func (c *captureLogger) Errorf(msg string, args ...interface{}) {}
+func (c *captureLogger) Infof(msg string, args ...interface{})  {}
+func (c *captureLogger) Debugf(msg string, args ...interface{}) {}
+func (c *captureLogger) Sub(module string) waLog.Logger         { return c }
+func (c *captureLogger) Warnf(msg string, args ...interface{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.warnings = append(c.warnings, fmt.Sprintf(msg, args...))
+}
+
+func newSyntheticOfflineClient(t *testing.T) *whatsmeow.Client {
+	t.Helper()
+	container, _, err := openWhatsAppSessionStoreWithDB(context.Background(), t.TempDir(), waLog.Noop)
+	if err != nil {
+		t.Fatalf("openWhatsAppSessionStoreWithDB: %v", err)
+	}
+	t.Cleanup(func() { _ = container.Close() })
+	device := container.NewDevice()
+	device.ID = &types.JID{User: "15550100000", Server: "s.whatsapp.net"}
+	if device.LIDs == nil {
+		device.LIDs = container.LIDMap
+	}
+	return whatsmeow.NewClient(device, waLog.Noop)
+}
+
+func TestSendHandlerReconcilesLockedLIDAndPropagatesMigrationFailure(t *testing.T) {
+	origStoreDir := storeDir
+	origToken := bridgeToken
+	origWarn := bridgeTokenWarnOnly
+	storeDir = t.TempDir()
+	bridgeToken = ""
+	bridgeTokenWarnOnly = false
+	t.Cleanup(func() {
+		storeDir = origStoreDir
+		bridgeToken = origToken
+		bridgeTokenWarnOnly = origWarn
+	})
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	// Case 1: Send to @lid recipient whose previously locked @lid chat now maps to pnJID.
+	lid1 := "911000111222@lid"
+	pn1 := "15550100911@s.whatsapp.net"
+	parsedPN1, _ := types.ParseJID(pn1)
+	earlier := time.Unix(1700002000, 0).UTC()
+	sentTS := time.Unix(1700002100, 0).UTC()
+
+	if err := store.StoreChat(lid1, "Locked LID 1", earlier); err != nil {
+		t.Fatalf("StoreChat lid1: %v", err)
+	}
+	if err := store.SetChatLocked(lid1, true); err != nil {
+		t.Fatalf("SetChatLocked lid1: %v", err)
+	}
+	if err := store.StoreMessage("WA-OLD-LOCKED-1", lid1, "911000111222", "prior locked msg", earlier, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage lid1: %v", err)
+	}
+
+	// Case 2: Send to phone-number recipient whose reverse lookup finds a locked @lid chat.
+	lid2 := "922000333444@lid"
+	pn2 := "15550100922@s.whatsapp.net"
+	parsedPN2, _ := types.ParseJID(pn2)
+
+	if err := store.StoreChat(lid2, "Locked LID 2", earlier); err != nil {
+		t.Fatalf("StoreChat lid2: %v", err)
+	}
+	if err := store.SetChatLocked(lid2, true); err != nil {
+		t.Fatalf("SetChatLocked lid2: %v", err)
+	}
+	if err := store.StoreMessage("WA-OLD-LOCKED-2", lid2, "922000333444", "prior locked msg 2", earlier, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage lid2: %v", err)
+	}
+
+	fc := &fakeSendClient{
+		connected: true,
+		selfUser:  "15550100000",
+		lidToPN: map[string]types.JID{
+			lid1: parsedPN1,
+			lid2: parsedPN2,
+		},
+	}
+	handler := newSendHandler(fc, store)
+
+	fc.nextResp = whatsmeow.SendResponse{ID: "WA-SENT-LOCKED-1", Timestamp: sentTS}
+	req := httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
+		`{"recipient":"`+lid1+`","message":"outbound to newly mapped locked lid"}`,
+	))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("send to lid1 status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	fc.nextResp = whatsmeow.SendResponse{ID: "WA-SENT-LOCKED-2", Timestamp: sentTS}
+	req = httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
+		`{"recipient":"`+pn2+`","message":"outbound to pn with locked lid alias"}`,
+	))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("send to pn2 status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Both chats must be reconciled to their canonical PN JIDs and remain locked;
+	// zero messages may be exposed via unlocked chats.
+	var unlockedExposed int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM chats JOIN messages ON jid = chat_jid WHERE locked = 0`).Scan(&unlockedExposed); err != nil {
+		t.Fatalf("query unlocked exposed: %v", err)
+	}
+	if unlockedExposed != 0 {
+		t.Fatalf("unlocked exposed messages = %d, want 0", unlockedExposed)
+	}
+	for _, tc := range []struct {
+		lid string
+		pn  string
+	}{{lid1, pn1}, {lid2, pn2}} {
+		var lidLeft, pnMsgs int
+		var pnLocked bool
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM chats WHERE jid = ?`, tc.lid).Scan(&lidLeft); err != nil {
+			t.Fatalf("count lid %s: %v", tc.lid, err)
+		}
+		if err := store.db.QueryRow(`SELECT locked FROM chats WHERE jid = ?`, tc.pn).Scan(&pnLocked); err != nil {
+			t.Fatalf("read locked %s: %v", tc.pn, err)
+		}
+		if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE chat_jid = ?`, tc.pn).Scan(&pnMsgs); err != nil {
+			t.Fatalf("count pn msgs %s: %v", tc.pn, err)
+		}
+		if lidLeft != 0 || !pnLocked || pnMsgs != 2 {
+			t.Fatalf("reconciliation for %s->%s: lidLeft=%d pnLocked=%v pnMsgs=%d, want 0, true, 2", tc.lid, tc.pn, lidLeft, pnLocked, pnMsgs)
+		}
+	}
+
+	// Case 3: Migration failure during /api/send must propagate local-persistence warning
+	// and must not create an unlocked PN chat row.
+	lid3 := "933000555666@lid"
+	pn3 := "15550100933@s.whatsapp.net"
+	parsedPN3, _ := types.ParseJID(pn3)
+	fc.lidToPN[lid3] = parsedPN3
+
+	if err := store.StoreChat(lid3, "Locked LID 3", earlier); err != nil {
+		t.Fatalf("StoreChat lid3: %v", err)
+	}
+	if err := store.SetChatLocked(lid3, true); err != nil {
+		t.Fatalf("SetChatLocked lid3: %v", err)
+	}
+	if _, err := store.db.Exec(`
+		CREATE TRIGGER fail_lid_chat_delete_send
+		BEFORE DELETE ON chats
+		WHEN OLD.jid = '` + lid3 + `'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated send migration failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	fc.nextResp = whatsmeow.SendResponse{ID: "WA-SENT-LOCKED-3-FAIL", Timestamp: sentTS}
+	req = httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
+		`{"recipient":"`+lid3+`","message":"must not leak to unlocked pn3"}`,
+	))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("failed-reconcile send status = %d, want 200", rec.Code)
+	}
+	var failResp SendMessageResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &failResp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !failResp.Success || !strings.Contains(failResp.Message, "failed to persist locally") {
+		t.Fatalf("unexpected failed-reconcile response: %+v", failResp)
+	}
+
+	var pn3Count int
+	var lid3Locked bool
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM chats WHERE jid = ?`, pn3).Scan(&pn3Count); err != nil {
+		t.Fatalf("count pn3 chat: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT locked FROM chats WHERE jid = ?`, lid3).Scan(&lid3Locked); err != nil {
+		t.Fatalf("read lid3 locked: %v", err)
+	}
+	if pn3Count != 0 || !lid3Locked {
+		t.Fatalf("failed send reconciliation leaked state: pn3Count=%d lid3Locked=%v, want 0, true", pn3Count, lid3Locked)
+	}
+}
+
+func TestHistorySyncReconcilesUnmappedLIDOutboundSend(t *testing.T) {
+	origStoreDir := storeDir
+	origToken := bridgeToken
+	origWarn := bridgeTokenWarnOnly
+	storeDir = t.TempDir()
+	bridgeToken = ""
+	bridgeTokenWarnOnly = false
+	t.Cleanup(func() {
+		storeDir = origStoreDir
+		bridgeToken = origToken
+		bridgeTokenWarnOnly = origWarn
+	})
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	client := newSyntheticOfflineClient(t)
+
+	// Send an outbound message to an unmapped @lid via /api/send.
+	unmappedLID := "944000111222@lid"
+	pnJID := "15550100944@s.whatsapp.net"
+	parsedLID, _ := types.ParseJID(unmappedLID)
+	parsedPN, _ := types.ParseJID(pnJID)
+	sentTS := time.Unix(1700003000, 0).UTC()
+
+	fc := &fakeSendClient{
+		connected: true,
+		selfUser:  "15550100000",
+		lidToPN:   map[string]types.JID{}, // unmapped at send time
+		nextResp:  whatsmeow.SendResponse{ID: "WA-HIST-DEDUP-1", Timestamp: sentTS},
+	}
+	handler := newSendHandler(fc, store)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/send", bytes.NewBufferString(
+		`{"recipient":"`+unmappedLID+`","message":"sent while lid was unmapped"}`,
+	))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/send status = %d, want 200", rec.Code)
+	}
+
+	// Now LID->PN mapping becomes available before history sync replays the conversation.
+	if err := client.Store.LIDs.PutLIDMapping(context.Background(), parsedLID, parsedPN); err != nil {
+		t.Fatalf("PutLIDMapping: %v", err)
+	}
+
+	histEvt := &events.HistorySync{
+		Data: &waHistorySync.HistorySync{
+			Conversations: []*waHistorySync.Conversation{
+				{
+					ID: proto.String(unmappedLID),
+					Messages: []*waHistorySync.HistorySyncMsg{
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									RemoteJID: proto.String(unmappedLID),
+									ID:        proto.String("WA-HIST-DEDUP-1"),
+									FromMe:    proto.Bool(true),
+								},
+								MessageTimestamp: proto.Uint64(uint64(sentTS.Unix())),
+								Message: &waProto.Message{
+									Conversation: proto.String("sent while lid was unmapped"),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	handleHistorySync(client, store, histEvt, waLog.Noop)
+
+	var totalRows, pnRows, lidChats int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id = 'WA-HIST-DEDUP-1'`).Scan(&totalRows); err != nil {
+		t.Fatalf("count total rows: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id = 'WA-HIST-DEDUP-1' AND chat_jid = ?`, pnJID).Scan(&pnRows); err != nil {
+		t.Fatalf("count pn rows: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM chats WHERE jid = ?`, unmappedLID).Scan(&lidChats); err != nil {
+		t.Fatalf("count lid chats: %v", err)
+	}
+	if totalRows != 1 || pnRows != 1 || lidChats != 0 {
+		t.Fatalf("history sync LID reconciliation failed: totalRows=%d pnRows=%d lidChats=%d, want 1, 1, 0", totalRows, pnRows, lidChats)
+	}
+}
+
+func TestLiveMessageReconcileFailureAbortsWriteAndMasksLogs(t *testing.T) {
+	origStoreDir := storeDir
+	storeDir = t.TempDir()
+	t.Cleanup(func() { storeDir = origStoreDir })
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	client := newSyntheticOfflineClient(t)
+
+	lidJID := "955000777888@lid"
+	pnJID := "15550100955@s.whatsapp.net"
+	parsedLID, _ := types.ParseJID(lidJID)
+	parsedPN, _ := types.ParseJID(pnJID)
+	if err := client.Store.LIDs.PutLIDMapping(context.Background(), parsedLID, parsedPN); err != nil {
+		t.Fatalf("PutLIDMapping: %v", err)
+	}
+
+	ts := time.Unix(1700004000, 0).UTC()
+	if err := store.StoreChat(lidJID, "Locked LID", ts); err != nil {
+		t.Fatalf("StoreChat lid: %v", err)
+	}
+	if err := store.SetChatLocked(lidJID, true); err != nil {
+		t.Fatalf("SetChatLocked lid: %v", err)
+	}
+	if err := store.StoreMessage("WA-LOCKED-ORIG", lidJID, "955000777888", "secret original", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatalf("StoreMessage lid: %v", err)
+	}
+
+	if _, err := store.db.Exec(`
+		CREATE TRIGGER fail_lid_chat_delete_live
+		BEFORE DELETE ON chats
+		WHEN OLD.jid LIKE '%@lid'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated live migration failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create abort trigger: %v", err)
+	}
+
+	// Direct MigrateLidJID error must mask both raw identifiers.
+	migErr := store.MigrateLidJID(lidJID, pnJID)
+	if migErr == nil || !strings.Contains(migErr.Error(), "simulated live migration failure") {
+		t.Fatalf("MigrateLidJID err = %v, want simulated live migration failure", migErr)
+	}
+	for _, raw := range []string{lidJID, pnJID, "955000777888", "15550100955"} {
+		if strings.Contains(migErr.Error(), raw) {
+			t.Fatalf("MigrateLidJID error leaked raw identifier %q: %v", raw, migErr)
+		}
+	}
+
+	// Live message arriving under @lid (resolved to pnJID) and under pnJID (reverse lookup)
+	// must NOT write an unlocked pnJID chat or message when migration fails.
+	capLog := &captureLogger{}
+	for idx, incomingChat := range []types.JID{parsedLID, parsedPN} {
+		handleMessage(client, store, &events.Message{
+			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{
+					Chat:     incomingChat,
+					Sender:   parsedPN,
+					IsFromMe: false,
+				},
+				ID:        types.MessageID(fmt.Sprintf("WA-LIVE-AFTER-FAIL-%d", idx)),
+				Timestamp: ts.Add(time.Duration(idx+1) * time.Minute),
+			},
+			Message: &waProto.Message{
+				Conversation: proto.String("must not appear in unlocked pn chat"),
+			},
+		}, capLog)
+	}
+
+	var pnChats, pnMsgs, lidMsgs int
+	var lidLocked bool
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM chats WHERE jid = ?`, pnJID).Scan(&pnChats); err != nil {
+		t.Fatalf("count pn chats: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE chat_jid = ?`, pnJID).Scan(&pnMsgs); err != nil {
+		t.Fatalf("count pn msgs: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT locked FROM chats WHERE jid = ?`, lidJID).Scan(&lidLocked); err != nil {
+		t.Fatalf("read lid locked: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE chat_jid = ?`, lidJID).Scan(&lidMsgs); err != nil {
+		t.Fatalf("count lid msgs: %v", err)
+	}
+	if pnChats != 0 || pnMsgs != 0 || !lidLocked || lidMsgs != 1 {
+		t.Fatalf("failed live reconciliation leaked writes: pnChats=%d pnMsgs=%d lidLocked=%v lidMsgs=%d, want 0, 0, true, 1", pnChats, pnMsgs, lidLocked, lidMsgs)
+	}
+
+	// Captured reconciliation warnings must be present and mask both raw identifiers.
+	if len(capLog.warnings) < 2 {
+		t.Fatalf("captured warnings = %d, want >= 2", len(capLog.warnings))
+	}
+	for _, w := range capLog.warnings {
+		if !strings.Contains(w, "Failed to reconcile @lid alias") {
+			t.Fatalf("unexpected warning: %q", w)
+		}
+		for _, raw := range []string{lidJID, pnJID, "955000777888", "15550100955"} {
+			if strings.Contains(w, raw) {
+				t.Fatalf("reconciliation warning leaked raw identifier %q: %q", raw, w)
+			}
+		}
 	}
 }

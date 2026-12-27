@@ -547,6 +547,7 @@ type sendClient interface {
 	Upload(ctx context.Context, plaintext []byte, appInfo whatsmeow.MediaType) (whatsmeow.UploadResponse, error)
 	SendMessage(ctx context.Context, to types.JID, message *waProto.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
 	ResolveChatJID(jid types.JID) types.JID
+	LookupLIDForPN(pn types.JID) (types.JID, bool)
 	SelfUser() string
 	LookupChatName(messageStore *MessageStore, jid types.JID, chatJID, sender string) string
 }
@@ -571,6 +572,17 @@ func (w whatsmeowSendClient) ResolveChatJID(jid types.JID) types.JID {
 	return resolveToPN(w.client, jid)
 }
 
+func (w whatsmeowSendClient) LookupLIDForPN(pn types.JID) (types.JID, bool) {
+	if w.client == nil || w.client.Store == nil || w.client.Store.LIDs == nil {
+		return types.JID{}, false
+	}
+	lid, err := w.client.Store.LIDs.GetLIDForPN(context.Background(), pn)
+	if err != nil || lid.IsEmpty() {
+		return types.JID{}, false
+	}
+	return lid, true
+}
+
 func (w whatsmeowSendClient) SelfUser() string {
 	if w.client != nil && w.client.Store != nil && w.client.Store.ID != nil {
 		return w.client.Store.ID.User
@@ -593,6 +605,9 @@ func recordSentMessage(sc sendClient, messageStore *MessageStore, recipientJID t
 
 	resolvedChat := sc.ResolveChatJID(recipientJID)
 	chatJID := resolvedChat.String()
+	if err := reconcileLidAlias(messageStore, recipientJID, resolvedChat, sc.LookupLIDForPN, nil); err != nil {
+		return fmt.Errorf("reconcile alias for %s: %w", maskJID(chatJID), err)
+	}
 	sender := sc.SelfUser()
 	ts := sendResp.Timestamp
 	if ts.IsZero() {
@@ -1248,24 +1263,31 @@ func reconcileLidAlias(
 	rawChat, resolvedChat types.JID,
 	lookupLID func(types.JID) (types.JID, bool),
 	logger waLog.Logger,
-) {
+) error {
 	if messageStore == nil {
-		return
+		return nil
 	}
 	pnJID := resolvedChat.String()
 	if rawChat.Server == "lid" && resolvedChat.Server == "s.whatsapp.net" && rawChat.String() != pnJID {
-		if err := messageStore.MigrateLidJID(rawChat.String(), pnJID); err != nil && logger != nil {
-			logger.Warnf("Failed to reconcile @lid alias %s -> %s: %v", maskJID(rawChat.String()), maskJID(pnJID), err)
+		if err := messageStore.MigrateLidJID(rawChat.String(), pnJID); err != nil {
+			if logger != nil {
+				logger.Warnf("Failed to reconcile @lid alias %s -> %s: %v", maskJID(rawChat.String()), maskJID(pnJID), err)
+			}
+			return err
 		}
-		return
+		return nil
 	}
 	if resolvedChat.Server == "s.whatsapp.net" && lookupLID != nil {
 		if lid, ok := lookupLID(resolvedChat); ok && !lid.IsEmpty() && lid.Server == "lid" {
-			if err := messageStore.MigrateLidJID(lid.String(), pnJID); err != nil && logger != nil {
-				logger.Warnf("Failed to reconcile @lid alias %s -> %s: %v", maskJID(lid.String()), maskJID(pnJID), err)
+			if err := messageStore.MigrateLidJID(lid.String(), pnJID); err != nil {
+				if logger != nil {
+					logger.Warnf("Failed to reconcile @lid alias %s -> %s: %v", maskJID(lid.String()), maskJID(pnJID), err)
+				}
+				return err
 			}
 		}
 	}
+	return nil
 }
 
 // Handle regular incoming messages with media support
@@ -1298,7 +1320,9 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			}
 		}
 	}
-	reconcileLidAlias(messageStore, msg.Info.Chat, chat, lookupLID, logger)
+	if err := reconcileLidAlias(messageStore, msg.Info.Chat, chat, lookupLID, logger); err != nil {
+		return
+	}
 	sender := resolveLiveSender(
 		msg.Info.IsFromMe,
 		msg.Info.IsGroup,
@@ -2374,17 +2398,37 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 			continue
 		}
 
+		rawJID := jid
+		var lookupLID func(types.JID) (types.JID, bool)
+		if client != nil && client.Store != nil && client.Store.LIDs != nil {
+			lookupLID = func(pn types.JID) (types.JID, bool) {
+				lid, err := client.Store.LIDs.GetLIDForPN(context.Background(), pn)
+				if err != nil || lid.IsEmpty() {
+					return types.JID{}, false
+				}
+				return lid, true
+			}
+		}
+
 		// Resolve @lid JID to @s.whatsapp.net JID
 		if jid.Server == "lid" {
+			if client == nil || client.Store == nil || client.Store.LIDs == nil {
+				logger.Warnf("Could not resolve @lid JID %s, skipping conversation", maskJID(chatJID))
+				continue
+			}
 			pn, err := client.Store.LIDs.GetPNForLID(context.Background(), jid)
 			if err == nil && !pn.IsEmpty() {
-				logger.Infof("Resolved @lid JID %s -> %s", chatJID, pn.String())
+				logger.Infof("Resolved @lid JID %s -> %s", maskJID(chatJID), maskJID(pn.String()))
 				chatJID = pn.String()
 				jid = pn
 			} else {
-				logger.Warnf("Could not resolve @lid JID %s, skipping conversation", chatJID)
+				logger.Warnf("Could not resolve @lid JID %s, skipping conversation", maskJID(chatJID))
 				continue
 			}
+		}
+
+		if err := reconcileLidAlias(messageStore, rawJID, jid, lookupLID, logger); err != nil {
+			continue
 		}
 
 		// Get appropriate chat name by passing the history sync conversation directly
@@ -2561,7 +2605,7 @@ func (store *MessageStore) MigrateLidJID(lidJID, pnJID string) error {
 			 SELECT ?, name, last_message_time, locked FROM chats WHERE jid = ?`,
 			pnJID, lidJID,
 		); err != nil {
-			return fmt.Errorf("ensure target chat %s: %w", pnJID, err)
+			return fmt.Errorf("ensure target chat %s: %w", maskJID(pnJID), err)
 		}
 
 		// If either side is locked, the merged phone chat stays locked
@@ -2572,7 +2616,7 @@ func (store *MessageStore) MigrateLidJID(lidJID, pnJID string) error {
 			 )`,
 			pnJID, lidJID, pnJID,
 		); err != nil {
-			return fmt.Errorf("preserve lock state for %s: %w", pnJID, err)
+			return fmt.Errorf("preserve lock state for %s: %w", maskJID(pnJID), err)
 		}
 
 		// Migrate messages that don't already exist under the target JID
@@ -2582,7 +2626,7 @@ func (store *MessageStore) MigrateLidJID(lidJID, pnJID string) error {
 			 FROM messages WHERE chat_jid = ?`,
 			pnJID, lidJID,
 		); err != nil {
-			return fmt.Errorf("copy messages %s -> %s: %w", lidJID, pnJID, err)
+			return fmt.Errorf("copy messages %s -> %s: %w", maskJID(lidJID), maskJID(pnJID), err)
 		}
 
 		// If the phone-JID row already exists with blank content, copy caption text from the @lid row
@@ -2602,7 +2646,7 @@ func (store *MessageStore) MigrateLidJID(lidJID, pnJID string) error {
 			   )`,
 			lidJID, pnJID, lidJID,
 		); err != nil {
-			return fmt.Errorf("backfill blank content %s -> %s: %w", lidJID, pnJID, err)
+			return fmt.Errorf("backfill blank content %s -> %s: %w", maskJID(lidJID), maskJID(pnJID), err)
 		}
 
 		// Update last_message_time on target chat if @lid had a newer timestamp
@@ -2615,19 +2659,19 @@ func (store *MessageStore) MigrateLidJID(lidJID, pnJID string) error {
 			 ) WHERE jid = ?`,
 			lidJID, pnJID, pnJID,
 		); err != nil {
-			return fmt.Errorf("update last_message_time for %s: %w", pnJID, err)
+			return fmt.Errorf("update last_message_time for %s: %w", maskJID(pnJID), err)
 		}
 
 		// Delete old @lid data only after all copies and updates succeed
 		if _, err := tx.Exec(`DELETE FROM messages WHERE chat_jid = ?`, lidJID); err != nil {
-			return fmt.Errorf("delete old lid messages %s: %w", lidJID, err)
+			return fmt.Errorf("delete old lid messages %s: %w", maskJID(lidJID), err)
 		}
 		if _, err := tx.Exec(`DELETE FROM chats WHERE jid = ?`, lidJID); err != nil {
-			return fmt.Errorf("delete old lid chat %s: %w", lidJID, err)
+			return fmt.Errorf("delete old lid chat %s: %w", maskJID(lidJID), err)
 		}
 
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit lid migration %s -> %s: %w", lidJID, pnJID, err)
+			return fmt.Errorf("commit lid migration %s -> %s: %w", maskJID(lidJID), maskJID(pnJID), err)
 		}
 		committed = true
 		return nil
@@ -2688,7 +2732,7 @@ func migrateLidJIDs(client *whatsmeow.Client, messageStore *MessageStore, logger
 		logger.Infof("Migrating @lid JID %s -> %s", lidJID, pnJID)
 
 		if err := messageStore.MigrateLidJID(lidJID, pnJID); err != nil {
-			logger.Warnf("Failed to migrate @lid JID %s -> %s: %v", lidJID, pnJID, err)
+			logger.Warnf("Failed to migrate @lid JID %s -> %s: %v", maskJID(lidJID), maskJID(pnJID), err)
 			continue
 		}
 
