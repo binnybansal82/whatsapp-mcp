@@ -228,7 +228,7 @@ func downloadMediaWithClient(ctx context.Context, client downloadClient, message
 		return false, "", "", "", fmt.Errorf("failed to save media file: %s", redactErr(err))
 	}
 
-	fmt.Printf("Successfully downloaded %s media for %s (%s, %d bytes)\n", mediaType, maskJID(chatJID), filename, len(mediaData))
+	fmt.Printf("Successfully downloaded %s media for %s (%s, %d bytes)\n", mediaType, maskJID(chatJID), redactLogText(filepath.Base(filename)), len(mediaData))
 	return true, mediaType, filename, absPath, nil
 }
 

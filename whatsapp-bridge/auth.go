@@ -15,6 +15,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
+	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
 func parseEnvBool(v string) bool {
@@ -122,12 +123,13 @@ func maskJID(s string) string {
 
 var (
 	rawJIDLogPattern   = regexp.MustCompile(`[0-9A-Za-z._:+-]+@(?:s\.whatsapp\.net|lid|g\.us)`)
-	rawPhoneLogPattern = regexp.MustCompile(`\b\d{7,15}\b`)
+	rawPhoneLogPattern = regexp.MustCompile(`\d+`)
 )
 
 // redactLogText masks any raw WhatsApp JIDs (@s.whatsapp.net, @lid, @g.us) and
-// raw 7-15 digit phone-like sequences in log/error strings while leaving
-// already-masked JIDs (***123@...) intact.
+// any contiguous 7-18 digit phone/ID runs (even when adjacent to underscores
+// or letters, such as in filenames) while leaving already-masked JIDs
+// (***123@...) intact.
 func redactLogText(s string) string {
 	if s == "" {
 		return ""
@@ -136,7 +138,10 @@ func redactLogText(s string) string {
 		return maskJID(match)
 	})
 	out = rawPhoneLogPattern.ReplaceAllStringFunc(out, func(match string) string {
-		return maskJID(match)
+		if len(match) >= 7 && len(match) <= 18 {
+			return maskJID(match)
+		}
+		return match
 	})
 	return out
 }
@@ -147,6 +152,43 @@ func redactErr(err error) string {
 		return ""
 	}
 	return redactLogText(err.Error())
+}
+
+// redactingLogger wraps any waLog.Logger (including Sub loggers) so formatted
+// log output from bridge code and whatsmeow internals never emits raw JIDs or
+// raw phone digits.
+type redactingLogger struct {
+	inner waLog.Logger
+}
+
+func newRedactingLogger(inner waLog.Logger) waLog.Logger {
+	if inner == nil {
+		return waLog.Noop
+	}
+	if _, already := inner.(*redactingLogger); already {
+		return inner
+	}
+	return &redactingLogger{inner: inner}
+}
+
+func (l *redactingLogger) Errorf(msg string, args ...interface{}) {
+	l.inner.Errorf("%s", redactLogText(fmt.Sprintf(msg, args...)))
+}
+
+func (l *redactingLogger) Warnf(msg string, args ...interface{}) {
+	l.inner.Warnf("%s", redactLogText(fmt.Sprintf(msg, args...)))
+}
+
+func (l *redactingLogger) Infof(msg string, args ...interface{}) {
+	l.inner.Infof("%s", redactLogText(fmt.Sprintf(msg, args...)))
+}
+
+func (l *redactingLogger) Debugf(msg string, args ...interface{}) {
+	l.inner.Debugf("%s", redactLogText(fmt.Sprintf(msg, args...)))
+}
+
+func (l *redactingLogger) Sub(module string) waLog.Logger {
+	return &redactingLogger{inner: l.inner.Sub(module)}
 }
 
 var (

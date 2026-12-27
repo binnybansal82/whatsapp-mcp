@@ -1,12 +1,14 @@
 """Hardening guard tests for whatsapp-mcp-server and repo-level invariants.
 
 Enforces:
-1. Locked-chat policy guard: every @mcp.tool() in whatsapp-mcp-server declares
-   an explicit locked-chat policy in policy.MCP_TOOL_LOCKED_CHAT_POLICY, only
-   documented exceptions skip blocking, and every read tool is probed at
-   runtime against an isolated synthetic DB containing locked chats and @lid
-   aliases.
-2. Synthetic JID collision guard: every JID literal across Go tests, Python
+1. Locked-chat policy guard: loads main.py and server.py with a FastMCP stub so
+   every registered tool (whether via @mcp.tool(), mcp.tool()(fn), or
+   mcp.add_tool(fn)) is inventoried against policy.MCP_TOOL_LOCKED_CHAT_POLICY,
+   only documented exceptions skip blocking, and every registered read tool
+   wrapper is probed at runtime against an isolated synthetic DB containing
+   locked chats and @lid aliases.
+2. Synthetic JID collision guard: every JID literal, structured Go JID
+   (types.JID / types.NewJID), and verifier shell JID across Go tests, Python
    tests, and the verification harness conforms to the reserved synthetic
    namespace and never collides with DEFAULT_PADEL_MATCH_GROUPS.
 3. Makefile quoting & dry-run check: every Make variable expansion in Makefile
@@ -16,9 +18,9 @@ Enforces:
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import datetime as dt
+import importlib.util
 import io
 import json
 import os
@@ -29,6 +31,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
 
@@ -42,32 +45,78 @@ import policy  # noqa: E402
 import whatsapp  # noqa: E402
 
 
-def _discover_mcp_tools(mcp_dir: pathlib.Path) -> dict[str, pathlib.Path]:
-    """Parse all top-level Python files in whatsapp-mcp-server for @mcp.tool() functions."""
-    tools: dict[str, pathlib.Path] = {}
-    for py_path in sorted(mcp_dir.glob("*.py")):
-        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for dec in node.decorator_list:
-                target = dec.func if isinstance(dec, ast.Call) else dec
-                if (
-                    isinstance(target, ast.Attribute)
-                    and target.attr == "tool"
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id == "mcp"
-                ):
-                    if node.name in tools:
-                        raise AssertionError(
-                            f"Duplicate @mcp.tool() {node.name!r} in {tools[node.name]} and {py_path}"
-                        )
-                    tools[node.name] = py_path
-    return tools
+class _StubFastMCP:
+    """Minimal FastMCP stand-in that captures every registered MCP tool."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.tools: dict[str, object] = {}
+
+    def tool(self, *args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            fn = args[0]
+            self.add_tool(fn)
+            return fn
+
+        explicit_name = kwargs.get("name")
+
+        def decorator(fn):
+            self.add_tool(fn, name=explicit_name)
+            return fn
+
+        return decorator
+
+    def add_tool(self, fn, name: str | None = None) -> None:
+        tool_name = name or fn.__name__
+        if tool_name in self.tools:
+            raise AssertionError(f"Duplicate MCP tool registration: {tool_name!r}")
+        self.tools[tool_name] = fn
+
+    def run(self, *args, **kwargs) -> None:  # pragma: no cover
+        pass
+
+
+def _load_registered_mcp_tools() -> tuple[_StubFastMCP, dict[str, object]]:
+    """Import main.py and server.py under a FastMCP stub and return registered tools."""
+    mcp_pkg = types.ModuleType("mcp")
+    mcp_server_pkg = types.ModuleType("mcp.server")
+    mcp_fastmcp_mod = types.ModuleType("mcp.server.fastmcp")
+    mcp_fastmcp_mod.FastMCP = _StubFastMCP
+
+    saved_modules = {
+        k: sys.modules.get(k)
+        for k in ("mcp", "mcp.server", "mcp.server.fastmcp", "main", "server")
+    }
+    sys.modules["mcp"] = mcp_pkg
+    sys.modules["mcp.server"] = mcp_server_pkg
+    sys.modules["mcp.server.fastmcp"] = mcp_fastmcp_mod
+    sys.modules.pop("main", None)
+    sys.modules.pop("server", None)
+
+    try:
+        main_spec = importlib.util.spec_from_file_location("main", str(MCP_DIR / "main.py"))
+        assert main_spec and main_spec.loader
+        main_mod = importlib.util.module_from_spec(main_spec)
+        sys.modules["main"] = main_mod
+        main_spec.loader.exec_module(main_mod)
+
+        server_spec = importlib.util.spec_from_file_location("server", str(MCP_DIR / "server.py"))
+        assert server_spec and server_spec.loader
+        server_mod = importlib.util.module_from_spec(server_spec)
+        sys.modules["server"] = server_mod
+        server_spec.loader.exec_module(server_mod)
+
+        return main_mod.mcp, dict(main_mod.mcp.tools)
+    finally:
+        for k, prev in saved_modules.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
 
 
 class TestMCPLockedChatPolicyGuard(unittest.TestCase):
-    """Every @mcp.tool() must declare and enforce its locked-chat policy."""
+    """Every registered MCP tool must declare and enforce its locked-chat policy."""
 
     ALLOWED_EXCEPTIONS = {
         "list_messages": "block_with_explicit_chat_exception",
@@ -76,13 +125,12 @@ class TestMCPLockedChatPolicyGuard(unittest.TestCase):
         "send_audio_message": "exception_outbound",
     }
 
-    def test_all_mcp_tools_declare_explicit_locked_chat_policy(self) -> None:
-        discovered = _discover_mcp_tools(MCP_DIR)
-        self.assertGreater(len(discovered), 0, "expected at least one @mcp.tool() in whatsapp-mcp-server")
+    def _assert_registered_tools_match_policy(self, registered_names: set[str]) -> None:
+        self.assertGreater(len(registered_names), 0, "expected at least one registered MCP tool")
 
         declared = policy.MCP_TOOL_LOCKED_CHAT_POLICY
-        missing = sorted(set(discovered) - set(declared))
-        stale = sorted(set(declared) - set(discovered))
+        missing = sorted(registered_names - set(declared))
+        stale = sorted(set(declared) - registered_names)
         self.assertEqual(missing, [], f"MCP tools missing locked-chat policy declaration: {missing}")
         self.assertEqual(stale, [], f"Stale policy entries for removed MCP tools: {stale}")
 
@@ -107,7 +155,21 @@ class TestMCPLockedChatPolicyGuard(unittest.TestCase):
                     f"{name}: declared block but listed in ALLOWED_EXCEPTIONS",
                 )
 
+    def test_all_mcp_tools_declare_explicit_locked_chat_policy(self) -> None:
+        mcp_inst, tools = _load_registered_mcp_tools()
+        self._assert_registered_tools_match_policy(set(tools))
+
+        # Negative check: registering a tool dynamically via mcp.tool()(fn) must fail the guard.
+        def get_recent():
+            return []
+
+        mcp_inst.tool()(get_recent)
+        with self.assertRaises(AssertionError):
+            self._assert_registered_tools_match_policy(set(mcp_inst.tools))
+
     def test_every_local_db_read_tool_enforces_locked_chat_policy_at_runtime(self) -> None:
+        _, tools = _load_registered_mcp_tools()
+
         now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
         ts = lambda mins: (now - dt.timedelta(minutes=mins)).isoformat(sep=" ")
         tomorrow = (now + dt.timedelta(days=1)).strftime("%d/%m/%Y")
@@ -218,66 +280,66 @@ class TestMCPLockedChatPolicyGuard(unittest.TestCase):
 
             try:
                 def probe_search_contacts() -> None:
-                    jids = {c.jid for c in whatsapp.search_contacts("GuardProbe")}
+                    jids = {c.jid for c in tools["search_contacts"]("GuardProbe")}
                     self.assertIn(unlocked_pn, jids)
                     self.assertNotIn(locked_pn, jids)
                     self.assertNotIn(alias_pn, jids)
                     self.assertNotIn(locked_alias_lid, jids)
 
                 def probe_list_messages() -> None:
-                    broad = whatsapp.list_messages(query="SHARED_GUARD_TOK", include_context=False)
+                    broad = tools["list_messages"](query="SHARED_GUARD_TOK", include_context=False)
                     self.assertIn("UNLOCKED_OK", broad)
                     self.assertNotIn("LOCKED_SECRET", broad)
                     self.assertNotIn("ALIAS_LOCKED_SECRET", broad)
-                    explicit = whatsapp.list_messages(chat_jid=locked_pn, include_context=False)
+                    explicit = tools["list_messages"](chat_jid=locked_pn, include_context=False)
                     self.assertIn("LOCKED_SECRET", explicit)
 
                 def probe_list_chats() -> None:
-                    jids = {c.jid for c in whatsapp.list_chats(limit=50)}
+                    jids = {c.jid for c in tools["list_chats"](limit=50)}
                     self.assertIn(unlocked_pn, jids)
                     self.assertNotIn(locked_pn, jids)
                     self.assertNotIn(alias_pn, jids)
 
                 def probe_get_chat() -> None:
-                    self.assertIsNotNone(whatsapp.get_chat(unlocked_pn))
-                    self.assertIsNone(whatsapp.get_chat(locked_pn))
-                    self.assertIsNone(whatsapp.get_chat(alias_pn))
+                    self.assertIsNotNone(tools["get_chat"](unlocked_pn))
+                    self.assertIsNone(tools["get_chat"](locked_pn))
+                    self.assertIsNone(tools["get_chat"](alias_pn))
 
                 def probe_get_direct_chat_by_contact() -> None:
-                    self.assertIsNotNone(whatsapp.get_direct_chat_by_contact("15550106101"))
-                    self.assertIsNone(whatsapp.get_direct_chat_by_contact("15550106102"))
-                    self.assertIsNone(whatsapp.get_direct_chat_by_contact("15550106103"))
+                    self.assertIsNotNone(tools["get_direct_chat_by_contact"]("15550106101"))
+                    self.assertIsNone(tools["get_direct_chat_by_contact"]("15550106102"))
+                    self.assertIsNone(tools["get_direct_chat_by_contact"]("15550106103"))
 
                 def probe_get_contact_chats() -> None:
-                    self.assertTrue(any(c.jid == unlocked_pn for c in whatsapp.get_contact_chats(unlocked_pn)))
-                    self.assertEqual(whatsapp.get_contact_chats(locked_pn), [])
-                    self.assertEqual(whatsapp.get_contact_chats(alias_pn), [])
+                    self.assertTrue(any(c.jid == unlocked_pn for c in tools["get_contact_chats"](unlocked_pn)))
+                    self.assertEqual(tools["get_contact_chats"](locked_pn), [])
+                    self.assertEqual(tools["get_contact_chats"](alias_pn), [])
 
                 def probe_get_last_interaction() -> None:
-                    self.assertIn("UNLOCKED_OK", whatsapp.get_last_interaction(unlocked_pn))
-                    self.assertIsNone(whatsapp.get_last_interaction(locked_pn))
-                    self.assertIsNone(whatsapp.get_last_interaction(alias_pn))
+                    self.assertIn("UNLOCKED_OK", tools["get_last_interaction"](unlocked_pn))
+                    self.assertIsNone(tools["get_last_interaction"](locked_pn))
+                    self.assertIsNone(tools["get_last_interaction"](alias_pn))
 
                 def probe_get_message_context() -> None:
-                    self.assertEqual(whatsapp.get_message_context("m-un-1").message.id, "m-un-1")
+                    self.assertEqual(tools["get_message_context"]("m-un-1").message.id, "m-un-1")
                     with self.assertRaises(ValueError):
-                        whatsapp.get_message_context("m-lk-1")
+                        tools["get_message_context"]("m-lk-1")
                     with self.assertRaises(ValueError):
-                        whatsapp.get_message_context("m-al-1")
+                        tools["get_message_context"]("m-al-1")
 
                 def probe_get_chats_with_context() -> None:
-                    jids = {c["jid"] for c in whatsapp.get_chats_with_context(limit=50)}
+                    jids = {c["jid"] for c in tools["get_chats_with_context"](limit=50)}
                     self.assertIn(unlocked_pn, jids)
                     self.assertNotIn(locked_pn, jids)
                     self.assertNotIn(alias_pn, jids)
 
                 def probe_find_padel_matches() -> None:
-                    venues = {m.get("venue") for m in padel.find_padel_matches(tomorrow_iso, tomorrow_iso)}
+                    venues = {m.get("venue") for m in tools["find_padel_matches"](tomorrow_iso, tomorrow_iso)}
                     self.assertIn("GUARD UNLOCKED VENUE", venues)
                     self.assertNotIn("GUARD LOCKED VENUE", venues)
 
                 def probe_discover_padel_groups() -> None:
-                    res = padel.discover_padel_groups(lookback_days=7)
+                    res = tools["discover_padel_groups"](lookback_days=7)
                     known = {g["jid"] for g in res["known_groups"]}
                     new = {g["jid"] for g in res["new_groups"]}
                     self.assertIn(unlocked_group, known)
@@ -329,17 +391,26 @@ class TestMCPLockedChatPolicyGuard(unittest.TestCase):
                     os.environ["WHATSAPP_SESSION_DB_PATH"] = orig_env_session
 
     def test_download_media_delegates_to_locked_guarded_bridge_endpoint(self) -> None:
+        _, tools = _load_registered_mcp_tools()
         fake_resp = unittest.mock.MagicMock()
         fake_resp.status_code = 403
         fake_resp.json.return_value = {"success": False, "message": "chat is locked"}
         stdout_buf = io.StringIO()
+
+        def _forbid_open(*args, **kwargs):
+            raise AssertionError(f"download_media test must not open operator files: {args!r}")
+
         with (
             unittest.mock.patch.object(whatsapp, "_verify_bridge_account_guard", return_value=(True, "")),
+            unittest.mock.patch.object(
+                whatsapp, "_bridge_headers", return_value={"X-Bridge-Token": "synthetic-guard-token"}
+            ),
+            unittest.mock.patch("builtins.open", side_effect=_forbid_open),
             unittest.mock.patch.object(whatsapp.requests, "post", return_value=fake_resp) as mock_post,
             contextlib.redirect_stdout(stdout_buf),
         ):
-            res = whatsapp.download_media("m-locked", "15550106102@s.whatsapp.net")
-        self.assertIsNone(res)
+            res = tools["download_media"]("m-locked", "15550106102@s.whatsapp.net")
+        self.assertEqual(res, {"success": False, "message": "Failed to download media"})
         self.assertEqual(mock_post.call_count, 1)
         called_url = mock_post.call_args.args[0]
         self.assertTrue(called_url.endswith("/download"), f"unexpected URL: {called_url}")
@@ -349,18 +420,40 @@ class TestSyntheticJIDCollisionGuard(unittest.TestCase):
     """Test and verifier synthetic fixture JIDs must never collide with real or default JIDs."""
 
     JID_LITERAL_RE = re.compile(r"(?:\*\*\*)?[0-9A-Za-z._:-]+@(?:s\.whatsapp\.net|lid|g\.us)")
-    VALID_SYNTHETIC_PN = re.compile(r"^155501\d{5}(?::\d+)?@s\.whatsapp\.net$")
+    GO_STRUCT_JID_RE = re.compile(
+        r'types\.JID\s*\{\s*User\s*:\s*"([^"]+)"\s*,\s*Server\s*:\s*(?:"([^"]+)"|(types\.(?:DefaultUserServer|GroupServer|HiddenUserServer)))'
+    )
+    GO_NEW_JID_RE = re.compile(
+        r'types\.NewJID\(\s*"([^"]+)"\s*,\s*(?:"([^"]+)"|(types\.(?:DefaultUserServer|GroupServer|HiddenUserServer)))\s*\)'
+    )
+    SHELL_EXPECTED_PHONE_RE = re.compile(r'SYNTHETIC_EXPECTED_PHONE="(\d+)"')
+    VALID_SYNTHETIC_PN = re.compile(r"^155501\d{5}(?::(?:\d+|notanumber))?@s\.whatsapp\.net$")
     VALID_SYNTHETIC_GROUP = re.compile(r"^12036300000000\d{4}@g\.us$")
     VALID_SYNTHETIC_LID = re.compile(
         r"^(?:other|777000\d{6}|888000\d{6}|9\d{2}000\d{6}|9\d0000000\d{3}|99990000000\d{3}|1+|2+|9+)@lid$"
     )
     DEVICE_FRAGMENT_RE = re.compile(r"^:\d+@s\.whatsapp\.net$")
+    GO_SERVER_CONSTS = {
+        "types.DefaultUserServer": "s.whatsapp.net",
+        "types.GroupServer": "g.us",
+        "types.HiddenUserServer": "lid",
+    }
 
-    def test_fixture_jids_use_reserved_synthetic_namespace_and_never_collide(self) -> None:
-        default_groups = set(padel.DEFAULT_PADEL_MATCH_GROUPS)
+    def _extract_jids_from_text(self, path: pathlib.Path, text: str) -> list[str]:
+        jids = list(self.JID_LITERAL_RE.findall(text))
+        if path.suffix == ".go":
+            for pattern in (self.GO_STRUCT_JID_RE, self.GO_NEW_JID_RE):
+                for user, raw_srv, const_srv in pattern.findall(text):
+                    srv = raw_srv or self.GO_SERVER_CONSTS.get(const_srv, "")
+                    if srv in ("s.whatsapp.net", "g.us", "lid"):
+                        jids.append(f"{user}@{srv}")
+        if path.name == "verify":
+            for phone in self.SHELL_EXPECTED_PHONE_RE.findall(text):
+                jids.append(f"{phone}@s.whatsapp.net")
+        return jids
+
+    def _scan_fixture_jids(self, default_groups: set[str]) -> tuple[int, list[str]]:
         default_group_users = {g.split("@", 1)[0] for g in default_groups}
-        self.assertGreater(len(default_groups), 0)
-
         target_files = sorted(
             list((REPO_ROOT / "whatsapp-bridge").glob("*_test.go"))
             + list((MCP_DIR / "tests").glob("*.py"))
@@ -375,7 +468,7 @@ class TestSyntheticJIDCollisionGuard(unittest.TestCase):
                 continue
             rel = path.relative_to(REPO_ROOT)
             text = path.read_text(encoding="utf-8")
-            for jid in self.JID_LITERAL_RE.findall(text):
+            for jid in self._extract_jids_from_text(path, text):
                 if jid.startswith("***") or self.DEVICE_FRAGMENT_RE.match(jid):
                     continue
                 checked += 1
@@ -397,9 +490,24 @@ class TestSyntheticJIDCollisionGuard(unittest.TestCase):
                         violations.append(
                             f"{rel}: non-synthetic LID JID {jid!r} (must use reserved synthetic LID pattern)"
                         )
+        return checked, violations
 
+    def test_fixture_jids_use_reserved_synthetic_namespace_and_never_collide(self) -> None:
+        default_groups = set(padel.DEFAULT_PADEL_MATCH_GROUPS)
+        self.assertGreater(len(default_groups), 0)
+
+        checked, violations = self._scan_fixture_jids(default_groups)
         self.assertGreater(checked, 0, "expected to validate at least one fixture JID")
         self.assertEqual(violations, [], "Synthetic JID guard violations:\n" + "\n".join(violations))
+
+        # Negative check: colliding a default group with structured Go fixture
+        # types.JID{User: "120363000000000001", Server: "g.us"} in bridge_fixes_test.go must fail.
+        colliding = set(default_groups) | {"120363000000000001@g.us"}
+        _, neg_violations = self._scan_fixture_jids(colliding)
+        self.assertTrue(
+            any("120363000000000001@g.us" in v and "bridge_fixes_test.go" in v for v in neg_violations),
+            f"expected structured Go JID collision to be caught, got: {neg_violations!r}",
+        )
 
 
 class TestMakefileQuotingAndDryRun(unittest.TestCase):

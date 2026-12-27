@@ -30,7 +30,7 @@ func main() {
 	bg := newBGTracker(rootCtx)
 
 	// Set up logger
-	logger := waLog.Stdout("Client", "INFO", true)
+	logger := newRedactingLogger(waLog.Stdout("Client", "INFO", true))
 	logger.Infof("Starting WhatsApp client...")
 
 	if cfg.Offline {
@@ -64,7 +64,7 @@ func main() {
 	}
 
 	// Create database connection for storing session data
-	dbLog := waLog.Stdout("Database", "INFO", true)
+	dbLog := newRedactingLogger(waLog.Stdout("Database", "INFO", true))
 
 	container, err := openWhatsAppSessionStore(rootCtx, cfg.StoreDir, dbLog)
 	if err != nil {

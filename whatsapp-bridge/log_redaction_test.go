@@ -112,6 +112,16 @@ func assertNoRawJIDOrPhoneInLogs(t *testing.T, label string, lines []string, for
 	}
 }
 
+func assertMarkersPresent(t *testing.T, lines []string, markers []string) {
+	t.Helper()
+	joined := strings.Join(lines, "\n")
+	for _, marker := range markers {
+		if !strings.Contains(joined, marker) {
+			t.Errorf("expected exercised log marker %q to be captured, but it was missing", marker)
+		}
+	}
+}
+
 func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 	const (
 		pnDigits    = "15550109101"
@@ -123,18 +133,33 @@ func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 	)
 	forbidden := []string{pnDigits, lidDigits, groupDigits}
 
-	// 1. Direct helper checks for @s.whatsapp.net, @lid, @g.us, and bare digits.
-	sampleErr := fmt.Errorf("failed for %s, %s, %s, phone %s and path /tmp/%s/doc.pdf",
-		pnJID, lidJID, groupJID, pnDigits, pnJID)
+	// 1. Direct helper checks for @s.whatsapp.net, @lid, @g.us, and phone digits
+	//    adjacent to underscores or letters (e.g. filenames).
+	sampleErr := fmt.Errorf("failed for %s, %s, %s, contact_%s.txt, user%sabc and path /tmp/%s/doc.pdf",
+		pnJID, lidJID, groupJID, pnDigits, pnDigits, pnJID)
 	redacted := redactErr(sampleErr)
 	assertNoRawJIDOrPhoneInLogs(t, "redactErr", []string{redacted}, forbidden)
 	if !strings.Contains(redacted, "***101@s.whatsapp.net") ||
 		!strings.Contains(redacted, "***911@lid") ||
-		!strings.Contains(redacted, "***102@g.us") {
-		t.Fatalf("redactErr did not preserve masked suffixes: %q", redacted)
+		!strings.Contains(redacted, "***102@g.us") ||
+		!strings.Contains(redacted, "contact_***101.txt") {
+		t.Fatalf("redactErr did not preserve expected masked forms: %q", redacted)
 	}
 
-	// 2. Behavioral error-path checks across bridge components.
+	// 2. Production redactingLogger boundary (including Sub loggers used by whatsmeow).
+	rawSink := &recordingLogger{}
+	prodLogger := newRedactingLogger(rawSink)
+	subLogger := prodLogger.Sub("Group")
+	subLogger.Warnf("Failed to store LID mappings for members of %s: contact_%s.txt", groupJID, pnDigits)
+	prodLogger.Errorf("Dependency error for %s and %s", pnJID, lidJID)
+	assertMarkersPresent(t, rawSink.lines, []string{
+		"Failed to store LID mappings for members of",
+		"Dependency error for",
+	})
+	assertNoRawJIDOrPhoneInLogs(t, "redactingLogger", rawSink.lines, forbidden)
+
+	// 3. Behavioral error-path checks across bridge components (using unredacted sink
+	//    to prove call sites themselves also redact before passing to logger/stdout).
 	dir := t.TempDir()
 	store, err := NewMessageStore(dir)
 	if err != nil {
@@ -156,6 +181,11 @@ func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 		"https://mmg.whatsapp.net/v/t62/synth.enc?ccb=11-4", []byte{1}, []byte{2}, []byte{3}, 10); err != nil {
 		t.Fatalf("StoreMessage pn: %v", err)
 	}
+	if err := store.StoreMessage("m-red-fn", pnJID, pnDigits, "doc", ts, false, "document",
+		pnJID+"/contact_"+pnDigits+".pdf",
+		"https://mmg.whatsapp.net/v/t62/synth.enc?ccb=11-4", []byte{1}, []byte{2}, []byte{3}, 10); err != nil {
+		t.Fatalf("StoreMessage pn filename: %v", err)
+	}
 	if err := store.StoreMessage("m-red-grp", groupJID, pnDigits, "hello group", ts, false, "", "", "", nil, nil, nil, 0); err != nil {
 		t.Fatalf("StoreMessage group: %v", err)
 	}
@@ -172,6 +202,24 @@ func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 		t.Fatalf("create lid trigger: %v", err)
 	}
 
+	// Trigger to force StoreMessage failure in handleMessage with raw JID/phone in error.
+	if _, err := store.db.Exec(`
+		CREATE TRIGGER fail_redact_live_store
+		BEFORE INSERT ON messages
+		WHEN NEW.id = 'm-store-fail'
+		BEGIN
+			SELECT RAISE(ABORT, 'store failed for contact_` + pnDigits + `.txt (` + pnJID + `)');
+		END;
+	`); err != nil {
+		t.Fatalf("create store trigger: %v", err)
+	}
+
+	// Genuinely malformed JID whose device component fails types.ParseJID.
+	badJID := "15550109101:notanumber@s.whatsapp.net"
+	if _, parseErr := types.ParseJID(badJID); parseErr == nil {
+		t.Fatalf("fixture %q unexpectedly parsed cleanly in types.ParseJID", badJID)
+	}
+
 	recLog := &recordingLogger{}
 	stdout := captureStdout(t, func() {
 		// a. reconcileLidAlias failure
@@ -179,7 +227,7 @@ func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 		parsedPN, _ := types.ParseJID(pnJID)
 		_ = reconcileLidAlias(store, parsedLID, parsedPN, nil, recLog)
 
-		// b. handleMessage skipped empty message (direct + group)
+		// b. handleMessage: skipped empty message + storage failure with raw JID/phone
 		parsedGroup, _ := types.ParseJID(groupJID)
 		handleMessage(nil, store, &events.Message{
 			Info: types.MessageInfo{
@@ -191,6 +239,14 @@ func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 		}, recLog, nil)
 		handleMessage(nil, store, &events.Message{
 			Info: types.MessageInfo{
+				MessageSource: types.MessageSource{Chat: parsedPN, Sender: parsedPN},
+				ID:            "m-store-fail",
+				Timestamp:     ts,
+			},
+			Message: &waProto.Message{Conversation: proto.String("trigger store error")},
+		}, recLog, nil)
+		handleMessage(nil, store, &events.Message{
+			Info: types.MessageInfo{
 				MessageSource: types.MessageSource{Chat: parsedGroup, Sender: parsedPN, IsGroup: true},
 				ID:            "m-skip-grp",
 				Timestamp:     ts,
@@ -198,15 +254,15 @@ func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 			Message: &waProto.Message{},
 		}, recLog, nil)
 
-		// c. handleHistorySyncContext: invalid JID, unresolvable @lid, skipped empty message
-		badJID := pnJID + "@extra"
+		// c. handleHistorySyncContext: genuinely invalid JID parse, unresolvable @lid, skipped message
+		badCopy := badJID
 		lidCopy := lidJID
 		grpCopy := groupJID
 		tsUnix := uint64(ts.Unix())
 		handleHistorySyncContext(context.Background(), nil, store, &events.HistorySync{
 			Data: &waHistorySync.HistorySync{
 				Conversations: []*waHistorySync.Conversation{
-					{ID: &badJID},
+					{ID: &badCopy},
 					{ID: &lidCopy},
 					{
 						ID: &grpCopy,
@@ -227,7 +283,7 @@ func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 		// d. requestHistorySyncWithClient failing with an error containing raw JID + phone digits
 		requestHistorySyncWithClient(
 			context.Background(),
-			failingHistorySyncClient{err: fmt.Errorf("peer error for %s (%s) and %s", pnJID, pnDigits, groupJID)},
+			failingHistorySyncClient{err: fmt.Errorf("peer error for %s (contact_%s.txt) and %s", pnJID, pnDigits, groupJID)},
 			store,
 			0,
 			0,
@@ -237,13 +293,19 @@ func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 		offlineClient := newSyntheticOfflineClient(t)
 		migrateLidJIDs(context.Background(), offlineClient, store, recLog)
 
-		// f. downloadMediaWithClient failing on Download with error embedding raw JID
-		dlClient := &failingDownloadClient{
-			downloadErr: fmt.Errorf("cdn failed for %s (%s)", pnJID, pnDigits),
+		// f. downloadMediaWithClient: failed download + successful download with raw JID/phone in filename
+		dlFailClient := &failingDownloadClient{
+			downloadErr: fmt.Errorf("cdn failed for %s (contact_%s.txt)", pnJID, pnDigits),
 		}
-		_, _, _, _, dlErr := downloadMediaWithClient(context.Background(), dlClient, store, "m-red-pn", pnJID)
+		_, _, _, _, dlErr := downloadMediaWithClient(context.Background(), dlFailClient, store, "m-red-pn", pnJID)
 		if dlErr != nil {
 			recLog.Errorf("download error: %s", dlErr.Error())
+		}
+
+		dlOkClient := &fakeDownloadClient{payload: []byte("synthetic-pdf-bytes")}
+		ok, _, _, _, okErr := downloadMediaWithClient(context.Background(), dlOkClient, store, "m-red-fn", pnJID)
+		if !ok || okErr != nil {
+			t.Errorf("successful download with sensitive filename failed: ok=%v err=%v", ok, okErr)
 		}
 
 		// g. /api/send local-persistence failure warning
@@ -277,15 +339,23 @@ func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 			allLines = append(allLines, l)
 		}
 	}
-	if len(allLines) == 0 {
-		t.Fatal("expected captured log lines from error paths, got 0")
-	}
+	assertMarkersPresent(t, allLines, []string{
+		"Failed to reconcile @lid alias",
+		"Failed to store message:",
+		"Failed to parse JID",
+		"Could not resolve @lid JID",
+		"Failed to request history for",
+		"download error:",
+		"Successfully downloaded document media for",
+		"Warning: sent message",
+	})
 	assertNoRawJIDOrPhoneInLogs(t, "bridge logs", allLines, forbidden)
 }
 
 // TestLogStatementsUseMaskJIDForJIDVariables statically guards against adding
 // new log statements in whatsapp-bridge that pass raw JID or phone variables
-// directly without maskJID(...) or redactLogText(...).
+// directly without maskJID(...) or redactLogText(...), and ensures production
+// waLog.Stdout loggers are wrapped in newRedactingLogger.
 func TestLogStatementsUseMaskJIDForJIDVariables(t *testing.T) {
 	sensitiveIdents := map[string]bool{
 		"chatJID":     true,
@@ -297,6 +367,7 @@ func TestLogStatementsUseMaskJIDForJIDVariables(t *testing.T) {
 		"chatStr":     true,
 		"absPath":     true,
 		"localPath":   true,
+		"filename":    true,
 	}
 	sensitiveSelectors := map[string]bool{
 		"oldest.jid":    true,
@@ -309,6 +380,7 @@ func TestLogStatementsUseMaskJIDForJIDVariables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
+	stdoutWrappedCount := 0
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
@@ -318,40 +390,61 @@ func TestLogStatementsUseMaskJIDForJIDVariables(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse %s: %v", name, err)
 		}
+		var parentStack []ast.Node
 		ast.Inspect(file, func(n ast.Node) bool {
+			if n == nil {
+				parentStack = parentStack[:len(parentStack)-1]
+				return false
+			}
 			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			fnName := exprString(sel.X) + "." + sel.Sel.Name
-			isLogCall := fnName == "fmt.Printf" || fnName == "fmt.Println" ||
-				fnName == "logger.Errorf" || fnName == "logger.Warnf" ||
-				fnName == "logger.Infof" || fnName == "logger.Debugf"
-			if !isLogCall {
-				return true
-			}
-			for _, arg := range call.Args {
-				switch a := arg.(type) {
-				case *ast.Ident:
-					if sensitiveIdents[a.Name] {
-						pos := fset.Position(a.Pos())
-						t.Errorf("unmasked sensitive variable %q passed to %s at %s:%d (wrap with maskJID)",
-							a.Name, fnName, pos.Filename, pos.Line)
+			if ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					fnName := exprString(sel.X) + "." + sel.Sel.Name
+					if fnName == "waLog.Stdout" {
+						wrapped := false
+						if len(parentStack) > 0 {
+							if pCall, ok := parentStack[len(parentStack)-1].(*ast.CallExpr); ok {
+								if exprString(pCall.Fun) == "newRedactingLogger" {
+									wrapped = true
+								}
+							}
+						}
+						if !wrapped {
+							pos := fset.Position(call.Pos())
+							t.Errorf("waLog.Stdout at %s:%d must be wrapped in newRedactingLogger(...)", pos.Filename, pos.Line)
+						} else {
+							stdoutWrappedCount++
+						}
 					}
-				case *ast.SelectorExpr:
-					ref := exprString(a)
-					if sensitiveSelectors[ref] {
-						pos := fset.Position(a.Pos())
-						t.Errorf("unmasked sensitive field %q passed to %s at %s:%d (wrap with maskJID)",
-							ref, fnName, pos.Filename, pos.Line)
+					isLogCall := fnName == "fmt.Printf" || fnName == "fmt.Println" ||
+						fnName == "logger.Errorf" || fnName == "logger.Warnf" ||
+						fnName == "logger.Infof" || fnName == "logger.Debugf"
+					if isLogCall {
+						for _, arg := range call.Args {
+							switch a := arg.(type) {
+							case *ast.Ident:
+								if sensitiveIdents[a.Name] {
+									pos := fset.Position(a.Pos())
+									t.Errorf("unmasked sensitive variable %q passed to %s at %s:%d (wrap with maskJID/redactLogText)",
+										a.Name, fnName, pos.Filename, pos.Line)
+								}
+							case *ast.SelectorExpr:
+								ref := exprString(a)
+								if sensitiveSelectors[ref] {
+									pos := fset.Position(a.Pos())
+									t.Errorf("unmasked sensitive field %q passed to %s at %s:%d (wrap with maskJID)",
+										ref, fnName, pos.Filename, pos.Line)
+								}
+							}
+						}
 					}
 				}
 			}
+			parentStack = append(parentStack, n)
 			return true
 		})
+	}
+	if stdoutWrappedCount == 0 {
+		t.Fatal("expected to verify at least one wrapped waLog.Stdout logger")
 	}
 }

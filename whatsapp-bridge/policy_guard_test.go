@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -12,20 +13,91 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
+func checkHTTPRouteRegistrations(fset *token.FileSet, file *ast.File) []string {
+	var errs []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		muxRegCount := 0
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if sel.Sel.Name != "HandleFunc" && sel.Sel.Name != "Handle" {
+				return true
+			}
+			pos := fset.Position(call.Pos())
+			if fn.Name.Name != "newRESTMuxWithContext" {
+				errs = append(errs, fmt.Sprintf("HTTP route registration %s.%s outside restRoutesWithContext at %s:%d (in %s)",
+					exprString(sel.X), sel.Sel.Name, pos.Filename, pos.Line, fn.Name.Name))
+				return true
+			}
+			muxRegCount++
+			if muxRegCount > 1 {
+				errs = append(errs, fmt.Sprintf("extra HTTP route registration %s.%s inside newRESTMuxWithContext at %s:%d (must register only via restRoutesWithContext loop)",
+					exprString(sel.X), sel.Sel.Name, pos.Filename, pos.Line))
+				return true
+			}
+			if sel.Sel.Name != "HandleFunc" || len(call.Args) != 2 {
+				errs = append(errs, fmt.Sprintf("unexpected registration shape in newRESTMuxWithContext at %s:%d", pos.Filename, pos.Line))
+				return true
+			}
+			patSel, okPat := call.Args[0].(*ast.SelectorExpr)
+			hdlSel, okHdl := call.Args[1].(*ast.SelectorExpr)
+			if !okPat || !okHdl || patSel.Sel.Name != "pattern" || hdlSel.Sel.Name != "handler" {
+				errs = append(errs, fmt.Sprintf("direct non-registry route registration in newRESTMuxWithContext at %s:%d (expected rt.pattern, rt.handler)",
+					pos.Filename, pos.Line))
+			}
+			return true
+		})
+	}
+	return errs
+}
+
+func TestHTTPRouteRegistrationGuardRejectsDirectMuxCall(t *testing.T) {
+	src := `package main
+import "net/http"
+func newRESTMuxWithContext() *http.ServeMux {
+	mux := http.NewServeMux()
+	for _, rt := range routes {
+		mux.HandleFunc(rt.pattern, rt.handler)
+	}
+	mux.HandleFunc("/api/undeclared", nil)
+	return mux
+}`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "synthetic.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse synthetic: %v", err)
+	}
+	violations := checkHTTPRouteRegistrations(fset, file)
+	if len(violations) == 0 {
+		t.Fatal("expected checkHTTPRouteRegistrations to reject direct mux.HandleFunc beside registry loop")
+	}
+}
+
 // TestHTTPRoutesDeclareAndEnforceLockedChatPolicy enforces two invariants:
-//  1. Every HTTP route in whatsapp-bridge is registered through
-//     restRoutesWithContext (no stray Handle/HandleFunc calls) and declares an
-//     explicit lockedChatPolicy plus non-empty policyReason.
+//  1. Every HTTP route in whatsapp-bridge is registered exclusively through
+//     restRoutesWithContext (no stray or extra Handle/HandleFunc calls) and
+//     declares an explicit lockedChatPolicy plus non-empty policyReason.
 //  2. Only explicitly allowlisted exception routes may skip locked-chat
 //     blocking, and every "block" route is probed at runtime against a locked
 //     chat through the real REST mux.
 func TestHTTPRoutesDeclareAndEnforceLockedChatPolicy(t *testing.T) {
-	// 1. AST check: no Handle / HandleFunc registration outside newRESTMuxWithContext.
+	// 1. AST check: only the single registry loop call in newRESTMuxWithContext may register routes.
 	fset := token.NewFileSet()
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -40,29 +112,8 @@ func TestHTTPRoutesDeclareAndEnforceLockedChatPolicy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse %s: %v", name, err)
 		}
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				sel, ok := call.Fun.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				if sel.Sel.Name == "HandleFunc" || sel.Sel.Name == "Handle" {
-					if fn.Name.Name != "newRESTMuxWithContext" {
-						pos := fset.Position(call.Pos())
-						t.Errorf("HTTP route registration %s.%s outside restRoutesWithContext at %s:%d (in %s)",
-							exprString(sel.X), sel.Sel.Name, pos.Filename, pos.Line, fn.Name.Name)
-					}
-				}
-				return true
-			})
+		for _, v := range checkHTTPRouteRegistrations(fset, file) {
+			t.Error(v)
 		}
 	}
 
@@ -232,9 +283,81 @@ func exprString(expr ast.Expr) string {
 	}
 }
 
+func resolveServerExpr(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.BasicLit:
+		if e.Kind == token.STRING {
+			if unq, err := strconv.Unquote(e.Value); err == nil {
+				return unq
+			}
+		}
+	case *ast.SelectorExpr:
+		switch exprString(e) {
+		case "types.DefaultUserServer":
+			return "s.whatsapp.net"
+		case "types.GroupServer":
+			return "g.us"
+		case "types.HiddenUserServer":
+			return "lid"
+		}
+	}
+	return ""
+}
+
+func extractStructuredGoJIDs(file *ast.File) []string {
+	var jids []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CompositeLit:
+			if exprString(node.Type) != "types.JID" {
+				return true
+			}
+			var user, server string
+			for _, elt := range node.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				key := exprString(kv.Key)
+				if key == "User" {
+					if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if unq, err := strconv.Unquote(lit.Value); err == nil {
+							user = unq
+						}
+					}
+				} else if key == "Server" {
+					server = resolveServerExpr(kv.Value)
+				}
+			}
+			if user != "" && (server == "s.whatsapp.net" || server == "g.us" || server == "lid") {
+				jids = append(jids, user+"@"+server)
+			}
+		case *ast.CallExpr:
+			if exprString(node.Fun) != "types.NewJID" || len(node.Args) != 2 {
+				return true
+			}
+			lit, ok := node.Args[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			user, err := strconv.Unquote(lit.Value)
+			if err != nil || user == "" {
+				return true
+			}
+			server := resolveServerExpr(node.Args[1])
+			if server == "s.whatsapp.net" || server == "g.us" || server == "lid" {
+				jids = append(jids, user+"@"+server)
+			}
+		}
+		return true
+	})
+	return jids
+}
+
 // TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs enforces that every JID
-// literal in whatsapp-bridge/*_test.go belongs to the reserved synthetic test
-// namespace and never collides with production default JIDs in padel.py.
+// literal and structured Go JID (types.JID / types.NewJID) in
+// whatsapp-bridge/*_test.go belongs to the reserved synthetic test namespace
+// and never collides with production default JIDs in padel.py.
 func TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs(t *testing.T) {
 	defaultGroupJIDs := map[string]bool{}
 	padelPath := filepath.Join("..", "whatsapp-mcp-server", "padel.py")
@@ -251,16 +374,18 @@ func TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs(t *testing.T) {
 	}
 
 	jidLiteralRe := regexp.MustCompile(`(?:\*\*\*)?[0-9A-Za-z._:-]+@(?:s\.whatsapp\.net|lid|g\.us)`)
-	validSyntheticPN := regexp.MustCompile(`^155501\d{5}(?::\d+)?@s\.whatsapp\.net$`)
+	validSyntheticPN := regexp.MustCompile(`^155501\d{5}(?::(?:\d+|notanumber))?@s\.whatsapp\.net$`)
 	validSyntheticGroup := regexp.MustCompile(`^12036300000000\d{4}@g\.us$`)
 	validSyntheticLID := regexp.MustCompile(`^(?:other|777000\d{6}|888000\d{6}|9\d{2}000\d{6}|9\d0000000\d{3}|99990000000\d{3}|1+|2+|9+)@lid$`)
 	deviceFragmentRe := regexp.MustCompile(`^:\d+@s\.whatsapp\.net$`)
 
+	fset := token.NewFileSet()
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
 	checked := 0
+	structuredChecked := 0
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, "_test.go") {
@@ -270,7 +395,17 @@ func TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
-		for _, jid := range jidLiteralRe.FindAllString(string(raw), -1) {
+		file, err := parser.ParseFile(fset, name, raw, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+
+		candidates := jidLiteralRe.FindAllString(string(raw), -1)
+		structured := extractStructuredGoJIDs(file)
+		structuredChecked += len(structured)
+		candidates = append(candidates, structured...)
+
+		for _, jid := range candidates {
 			if strings.HasPrefix(jid, "***") || deviceFragmentRe.MatchString(jid) {
 				continue
 			}
@@ -294,7 +429,7 @@ func TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs(t *testing.T) {
 			}
 		}
 	}
-	if checked == 0 {
-		t.Fatal("expected to check at least one synthetic JID across *_test.go")
+	if checked == 0 || structuredChecked == 0 {
+		t.Fatalf("expected both string and structured JIDs checked, got total=%d structured=%d", checked, structuredChecked)
 	}
 }

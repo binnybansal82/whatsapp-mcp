@@ -523,7 +523,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Update chat in database with the message timestamp (keeps last message time updated)
 	err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
 	if err != nil {
-		logger.Warnf("Failed to store chat: %v", err)
+		logger.Warnf("Failed to store chat: %s", redactErr(err))
 	}
 
 	// Extract text content
@@ -566,7 +566,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	)
 
 	if err != nil {
-		logger.Warnf("Failed to store message: %v", err)
+		logger.Warnf("Failed to store message: %s", redactErr(err))
 	} else {
 		// Log message reception
 		timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")

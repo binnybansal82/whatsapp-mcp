@@ -135,7 +135,7 @@ func handleHistorySyncContext(ctx context.Context, client *whatsmeow.Client, mes
 
 			timestamp := time.Unix(int64(maxTS), 0)
 			if err := messageStore.StoreChat(chatJID, name, timestamp); err != nil {
-				logger.Warnf("Failed to store chat: %v", err)
+				logger.Warnf("Failed to store chat: %s", redactErr(err))
 			}
 
 			// Store messages
@@ -237,7 +237,7 @@ func handleHistorySyncContext(ctx context.Context, client *whatsmeow.Client, mes
 					fileLength,
 				)
 				if err != nil {
-					logger.Warnf("Failed to store history message: %v", err)
+					logger.Warnf("Failed to store history message: %s", redactErr(err))
 				} else {
 					syncedCount++
 					// Log successful message storage
