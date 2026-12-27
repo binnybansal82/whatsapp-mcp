@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -236,16 +237,52 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 	fmt.Printf("History sync complete. Stored %d messages.\n", syncedCount)
 }
 
+type historySyncClient interface {
+	IsConnected() bool
+	HasID() bool
+	BuildHistorySyncRequest(lastKnownMessageInfo *types.MessageInfo, count int) *waProto.Message
+	SendPeerMessage(ctx context.Context, msg *waProto.Message) (whatsmeow.SendResponse, error)
+}
+
+type whatsmeowHistorySyncClient struct {
+	client *whatsmeow.Client
+}
+
+func (c whatsmeowHistorySyncClient) IsConnected() bool {
+	return c.client != nil && c.client.IsConnected()
+}
+
+func (c whatsmeowHistorySyncClient) HasID() bool {
+	return c.client != nil && c.client.Store != nil && c.client.Store.ID != nil
+}
+
+func (c whatsmeowHistorySyncClient) BuildHistorySyncRequest(lastKnownMessageInfo *types.MessageInfo, count int) *waProto.Message {
+	if c.client == nil {
+		return nil
+	}
+	return c.client.BuildHistorySyncRequest(lastKnownMessageInfo, count)
+}
+
+func (c whatsmeowHistorySyncClient) SendPeerMessage(ctx context.Context, msg *waProto.Message) (whatsmeow.SendResponse, error) {
+	return c.client.SendPeerMessage(ctx, msg)
+}
+
 // Request on-demand history sync for chats that have few stored messages.
 // For each chat, finds the oldest known message and requests older history.
-func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore) {
-	if client == nil || !client.IsConnected() || client.Store.ID == nil {
+func requestHistorySync(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore) {
+	requestHistorySyncWithClient(ctx, whatsmeowHistorySyncClient{client: client}, messageStore, 5*time.Second, 2*time.Second)
+}
+
+func requestHistorySyncWithClient(ctx context.Context, client historySyncClient, messageStore *MessageStore, initialDelay, rateLimit time.Duration) {
+	if client == nil || !client.IsConnected() || !client.HasID() || messageStore == nil || messageStore.db == nil {
 		fmt.Println("Client not ready for history sync.")
 		return
 	}
 
-	// Wait for connection to stabilize
-	time.Sleep(5 * time.Second)
+	// Wait for connection to stabilize (abort promptly on shutdown).
+	if !sleepContext(ctx, initialDelay) {
+		return
+	}
 
 	if !client.IsConnected() {
 		fmt.Println("Client disconnected before history sync could start.")
@@ -253,7 +290,7 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore) {
 	}
 
 	// Query chats and their oldest message
-	rows, err := messageStore.db.Query(`
+	rows, err := messageStore.db.QueryContext(ctx, `
 		SELECT m.chat_jid, m.id, m.is_from_me, m.timestamp, COUNT(*) as msg_count
 		FROM messages m
 		JOIN chats c ON m.chat_jid = c.jid
@@ -263,7 +300,9 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore) {
 		LIMIT 50
 	`)
 	if err != nil {
-		fmt.Printf("Failed to query chats for history sync: %v\n", err)
+		if ctx.Err() == nil {
+			fmt.Printf("Failed to query chats for history sync: %v\n", err)
+		}
 		return
 	}
 	defer rows.Close()
@@ -289,9 +328,12 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore) {
 
 	// Now get the actual oldest message per chat
 	for _, ci := range chats {
+		if ctx.Err() != nil {
+			return
+		}
 		var oldest chatInfo
 		oldest.jid = ci.jid
-		err := messageStore.db.QueryRow(`
+		err := messageStore.db.QueryRowContext(ctx, `
 			SELECT id, is_from_me, timestamp FROM messages
 			WHERE chat_jid = ? ORDER BY timestamp ASC LIMIT 1
 		`, ci.jid).Scan(&oldest.msgID, &oldest.fromMe, &oldest.timestamp)
@@ -318,15 +360,20 @@ func requestHistorySync(client *whatsmeow.Client, messageStore *MessageStore) {
 			continue
 		}
 
-		_, err = client.SendPeerMessage(context.Background(), historyMsg)
+		_, err = client.SendPeerMessage(ctx, historyMsg)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			fmt.Printf("Failed to request history for %s: %v\n", oldest.jid, err)
 		} else {
 			fmt.Printf("Requested history sync for %s (before %s)\n", oldest.jid, oldest.timestamp.Format("2006-01-02 15:04:05"))
 		}
 
-		// Rate limit to avoid flooding
-		time.Sleep(2 * time.Second)
+		// Rate limit to avoid flooding (abort promptly on shutdown).
+		if !sleepContext(ctx, rateLimit) {
+			return
+		}
 	}
 
 	fmt.Printf("History sync requests complete for %d chats.\n", len(chats))

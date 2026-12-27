@@ -4,9 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,20 +21,13 @@ import (
 // buildCommit is injected at build time via -ldflags "-X main.buildCommit=...".
 var buildCommit = "dev"
 
-func waitForShutdown(srv *http.Server) {
-	exitChan := make(chan os.Signal, 1)
-	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
-	<-exitChan
-	if srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	}
-}
-
 func main() {
 	cfg := loadBridgeConfigFromEnv()
 	captions := newCaptionWaiters()
+
+	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	bg := newBGTracker(rootCtx)
 
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
@@ -55,21 +48,29 @@ func main() {
 		}
 
 		fmt.Printf("Offline REST server is running on http://%s. Press Ctrl+C to exit.\n", ln.Addr().String())
-		waitForShutdown(srv)
+		<-rootCtx.Done()
+		shutdownBridge(srv, bg, nil, func() { _ = messageStore.Close() }, defaultShutdownTimeout)
 		return
 	}
 
 	// Create database connection for storing session data
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
-	container, err := openWhatsAppSessionStore(context.Background(), cfg.StoreDir, dbLog)
+	container, err := openWhatsAppSessionStore(rootCtx, cfg.StoreDir, dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
+	var closeContainerOnce sync.Once
+	closeContainer := func() {
+		closeContainerOnce.Do(func() {
+			_ = container.Close()
+		})
+	}
+	defer closeContainer()
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice(context.Background())
+	deviceStore, err := container.GetFirstDevice(rootCtx)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -98,7 +99,7 @@ func main() {
 	defer messageStore.Close()
 
 	// Setup event handling for messages and history sync
-	client.AddEventHandler(func(evt interface{}) {
+	handlerID := client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
@@ -139,26 +140,45 @@ func main() {
 				}
 			}
 			// Migrate any @lid JIDs from previous syncs to @s.whatsapp.net
-			go migrateLidJIDs(client, messageStore, logger)
+			bg.Go(func(ctx context.Context) {
+				migrateLidJIDs(ctx, client, messageStore, logger)
+			})
 			// Request history sync to backfill chats with few stored messages
-			go requestHistorySync(client, messageStore)
-			go syncContactNames(client, messageStore, logger)
+			bg.Go(func(ctx context.Context) {
+				requestHistorySync(ctx, client, messageStore)
+			})
+			bg.Go(func(ctx context.Context) {
+				syncContactNames(ctx, client, messageStore, logger)
+			})
 			// Fetch app state to get current lock status for all chats
-			go func() {
-				time.Sleep(3 * time.Second)
+			bg.Go(func(ctx context.Context) {
+				if !sleepContext(ctx, 3*time.Second) {
+					return
+				}
 				logger.Infof("Fetching app state for lock status...")
-				err := client.FetchAppState(context.Background(), appstate.WAPatchRegularLow, true, false)
+				err := client.FetchAppState(ctx, appstate.WAPatchRegularLow, true, false)
 				if err != nil {
-					logger.Warnf("Failed to fetch app state for lock status: %v", err)
+					if ctx.Err() == nil {
+						logger.Warnf("Failed to fetch app state for lock status: %v", err)
+					}
 				} else {
 					logger.Infof("App state fetch complete")
 				}
-			}()
+			})
 
 		case *events.LoggedOut:
 			logger.Warnf("Device logged out, please scan QR code to log in again")
 		}
 	})
+
+	disconnectClient := func() {
+		client.RemoveEventHandler(handlerID)
+		client.Disconnect()
+	}
+	closeStores := func() {
+		_ = messageStore.Close()
+		closeContainer()
+	}
 
 	// Create channel to track connection success
 	connected := make(chan bool, 1)
@@ -166,7 +186,7 @@ func main() {
 	// Connect to WhatsApp
 	if client.Store.ID == nil {
 		// No ID stored, this is a new client, need to pair with phone
-		qrChan, _ := client.GetQRChannel(context.Background())
+		qrChan, _ := client.GetQRChannel(rootCtx)
 		err = client.Connect()
 		if err != nil {
 			logger.Errorf("Failed to connect: %v", err)
@@ -192,9 +212,14 @@ func main() {
 		select {
 		case <-connected:
 			fmt.Println("\nSuccessfully connected and authenticated!")
+		case <-rootCtx.Done():
+			_ = removePairingQR(cfg.StoreDir)
+			shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+			return
 		case <-time.After(3 * time.Minute):
 			_ = removePairingQR(cfg.StoreDir)
 			logger.Errorf("Timeout waiting for QR code scan")
+			shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
 			return
 		}
 	} else {
@@ -211,10 +236,14 @@ func main() {
 	}
 
 	// Wait a moment for connection to stabilize
-	time.Sleep(2 * time.Second)
+	if !sleepContext(rootCtx, 2*time.Second) {
+		shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+		return
+	}
 
 	if !client.IsConnected() {
 		logger.Errorf("Failed to establish stable connection")
+		shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
 		return
 	}
 
@@ -233,7 +262,7 @@ func main() {
 		fmt.Println("WhatsApp client is running without REST server. Press Ctrl+C to disconnect and exit.")
 	}
 
-	waitForShutdown(srv)
+	<-rootCtx.Done()
 	fmt.Println("Disconnecting...")
-	client.Disconnect()
+	shutdownBridge(srv, bg, disconnectClient, closeStores, defaultShutdownTimeout)
 }

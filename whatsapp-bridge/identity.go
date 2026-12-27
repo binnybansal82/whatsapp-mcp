@@ -209,15 +209,23 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	return name
 }
 
-func syncContactNames(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
-	contacts, err := client.Store.Contacts.GetAllContacts(context.Background())
+func syncContactNames(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
+	if ctx.Err() != nil {
+		return
+	}
+	contacts, err := client.Store.Contacts.GetAllContacts(ctx)
 	if err != nil {
-		logger.Warnf("Failed to get contacts: %v", err)
+		if ctx.Err() == nil {
+			logger.Warnf("Failed to get contacts: %v", err)
+		}
 		return
 	}
 
 	updated := 0
 	for jid, contact := range contacts {
+		if ctx.Err() != nil {
+			return
+		}
 		// Skip locked ID contacts
 		if jid.Server == "lid" {
 			continue
@@ -247,15 +255,17 @@ func syncContactNames(client *whatsmeow.Client, messageStore *MessageStore, logg
 
 // migrateLidJIDs resolves any existing @lid JIDs in the database to @s.whatsapp.net JIDs.
 // This is a one-time cleanup for data stored before @lid resolution was added to history sync.
-func migrateLidJIDs(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
-	if client == nil || client.Store == nil || client.Store.LIDs == nil || messageStore == nil {
+func migrateLidJIDs(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
+	if ctx.Err() != nil || client == nil || client.Store == nil || client.Store.LIDs == nil || messageStore == nil {
 		return
 	}
 
 	// Find all @lid chat JIDs
-	rows, err := messageStore.db.Query(`SELECT DISTINCT jid FROM chats WHERE jid LIKE '%@lid'`)
+	rows, err := messageStore.db.QueryContext(ctx, `SELECT DISTINCT jid FROM chats WHERE jid LIKE '%@lid'`)
 	if err != nil {
-		logger.Warnf("Failed to query @lid chats for migration: %v", err)
+		if ctx.Err() == nil {
+			logger.Warnf("Failed to query @lid chats for migration: %v", err)
+		}
 		return
 	}
 	defer rows.Close()
@@ -283,14 +293,20 @@ func migrateLidJIDs(client *whatsmeow.Client, messageStore *MessageStore, logger
 	migrated := 0
 
 	for _, lidJID := range lidJIDs {
+		if ctx.Err() != nil {
+			return
+		}
 		parsedJID, err := types.ParseJID(lidJID)
 		if err != nil {
 			logger.Warnf("Failed to parse @lid JID %s: %v", lidJID, err)
 			continue
 		}
 
-		pn, err := client.Store.LIDs.GetPNForLID(context.Background(), parsedJID)
+		pn, err := client.Store.LIDs.GetPNForLID(ctx, parsedJID)
 		if err != nil || pn.IsEmpty() {
+			if ctx.Err() != nil {
+				return
+			}
 			logger.Warnf("Could not resolve @lid JID %s, skipping", lidJID)
 			continue
 		}

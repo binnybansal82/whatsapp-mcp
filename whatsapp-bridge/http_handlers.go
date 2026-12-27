@@ -366,7 +366,7 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 			waitKeys[i] = waitKey
 			captions.store(waitKey, ch)
 			peerMsg := client.BuildUnavailableMessageRequest(chatJID, senderJID, msgID)
-			if _, err := client.SendPeerMessage(context.Background(), peerMsg); err != nil {
+			if _, err := client.SendPeerMessage(r.Context(), peerMsg); err != nil {
 				results[i].Error = fmt.Sprintf("placeholder resend request failed: %v", err)
 				captions.delete(waitKey)
 				waiters[i] = nil
@@ -393,6 +393,7 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 				results[i].Error = ""
 				captions.delete(waitKeys[i])
 				waiters[i] = nil
+			case <-r.Context().Done():
 			case <-time.After(wait):
 			}
 		}
@@ -407,8 +408,11 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 				break
 			}
 		}
-		if needFallback && client != nil && client.IsConnected() && client.IsLoggedIn() {
+		if needFallback && r.Context().Err() == nil && client != nil && client.IsConnected() && client.IsLoggedIn() {
 			for chatStr, chatJID := range chatsToFallback {
+				if r.Context().Err() != nil {
+					break
+				}
 				stillNeed := false
 				for i := range req.Messages {
 					if results[i].ChatJID == chatStr && waiters[i] != nil {
@@ -425,12 +429,14 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 					Timestamp:     time.Now().Add(2 * time.Second),
 				}
 				histMsg := client.BuildHistorySyncRequest(msgInfo, 50)
-				if _, err := client.SendPeerMessage(context.Background(), histMsg); err != nil {
+				if _, err := client.SendPeerMessage(r.Context(), histMsg); err != nil {
 					fmt.Printf("Fallback history request failed for %s: %v\n", maskJID(chatStr), err)
 				} else {
 					fmt.Printf("Requested on-demand history for %s to recover captions\n", maskJID(chatStr))
 				}
-				time.Sleep(300 * time.Millisecond)
+				if !sleepContext(r.Context(), 300*time.Millisecond) {
+					break
+				}
 			}
 			deadline = time.Now().Add(20 * time.Second)
 			for i, ch := range waiters {
@@ -447,6 +453,11 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 					results[i].Caption = cap
 					results[i].Source = "live_proto"
 					results[i].Error = ""
+				case <-r.Context().Done():
+					if results[i].Error == "" {
+						results[i].Error = "request cancelled"
+					}
+					results[i].Source = "not_fetched"
 				case <-time.After(wait):
 					if results[i].Error == "" {
 						results[i].Error = "could not read the live proto"

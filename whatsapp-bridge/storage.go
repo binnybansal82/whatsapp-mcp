@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	sqlite3 "github.com/mattn/go-sqlite3"
@@ -31,6 +32,8 @@ type MessageStore struct {
 	db        *sql.DB
 	dir       string
 	busySleep func(time.Duration)
+	closeOnce sync.Once
+	closeErr  error
 }
 
 const (
@@ -201,9 +204,15 @@ func NewMessageStore(dir string) (*MessageStore, error) {
 	return &MessageStore{db: db, dir: dir}, nil
 }
 
-// Close the database connection
+// Close closes the database connection once (safe to call multiple times).
 func (store *MessageStore) Close() error {
-	return store.db.Close()
+	if store == nil || store.db == nil {
+		return nil
+	}
+	store.closeOnce.Do(func() {
+		store.closeErr = store.db.Close()
+	})
+	return store.closeErr
 }
 
 const upsertChatSQL = `INSERT INTO chats (jid, name, last_message_time, locked) VALUES (?, ?, ?, 0)
