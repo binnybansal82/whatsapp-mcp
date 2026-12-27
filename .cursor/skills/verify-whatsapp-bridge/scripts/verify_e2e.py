@@ -55,6 +55,7 @@ REQUIRED_GO_TESTS = frozenset({
     "TestSendHandlerAllowsLockedChat",
     "TestSendHandlerMediaPathStagingConfinement",
     "TestPairingQRPermissionsAndLifecycle",
+    "TestLockedGuardFailsClosedOnAliasLookupError",
     "TestStartRESTServerEphemeralLoopback",
     "TestOfflineNilClientGuardsDoNotPanic",
     "TestMigrateLidJIDAtomicAndLockPreserving",
@@ -141,6 +142,7 @@ def _assert_isolation() -> dict[str, str]:
         "HOME": os.path.realpath(os.environ["HOME"]),
         "WHATSAPP_STORE_DIR": os.path.realpath(os.environ["WHATSAPP_STORE_DIR"]),
         "WHATSAPP_MESSAGES_DB_PATH": os.path.realpath(os.environ["WHATSAPP_MESSAGES_DB_PATH"]),
+        "WHATSAPP_SESSION_DB_PATH": os.path.realpath(os.environ["WHATSAPP_SESSION_DB_PATH"]),
         "WHATSAPP_BRIDGE_ENV": os.path.realpath(os.environ["WHATSAPP_BRIDGE_ENV"]),
         "WHATSAPP_MEDIA_STAGING_DIR": os.path.realpath(os.environ["WHATSAPP_MEDIA_STAGING_DIR"]),
     }
@@ -169,7 +171,7 @@ def _assert_isolation() -> dict[str, str]:
         "expected_commit": os.environ["VERIFY_EXPECTED_COMMIT"],
         "expected_account": os.environ["WHATSAPP_ACCOUNT"],
         "expected_phone": os.environ["VERIFY_EXPECTED_PHONE"],
-        "expected_jid": os.environ["WHATSAPP_EXPECTED_JID"],
+        "expected_jid": os.environ["VERIFY_EXPECTED_JID"],
     }
 
 
@@ -246,6 +248,8 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
                 msg("msg-g1", seed["group_jid"], "self-user", "Count me in for padel", 20, from_me=1),
                 msg("msg-g2", seed["group_jid"], "15550100202", "Court booked at 7pm", 10),
                 msg("msg-g-locksender", seed["group_jid"], seed["locked_jid"], "Group update from locked contact", 10),
+                msg("msg-dup-id", seed["group_jid"], "15550100202", "UNLOCKED_DUP_GROUP_TEXT", 25),
+                msg("msg-dup-id", seed["locked_jid"], "15550100999", f"LOCKED_DUP_SECRET {seed['locked_sentinel']}", 25),
                 msg("msg-lock1", seed["locked_jid"], "15550100999", f"Private note {seed['shared_vault_token']} {seed['locked_sentinel']}", 5),
                 msg("msg-lock-media", seed["locked_jid"], "15550100999", "Locked file caption", 4, mtype="document", fname="locked_note.txt"),
                 msg("msg-lock-only", seed["locked_only_jid"], "15550100998", f"Direct only secret {seed['locked_sentinel']}", 6),
@@ -669,8 +673,19 @@ class BridgeVerificationTests(unittest.TestCase):
         self.assertIn("Follow up question from Alice", unlocked_last)
         self.assertIsNone(locked_only_last)
         self.assertIsNotNone(locked_group_last)
+        self.assertIn("Group update from locked contact", locked_group_last)
         self.assertNotIn(sentinel, locked_group_last)
+        self.assertNotIn("Locked Vault Contact", locked_group_last)
         self.assertEqual(unlocked_msg_ctx.message.id, "msg-a2")
+
+        # Duplicate message ID across unlocked group and locked chat must stay isolated (R4).
+        dup_explicit = self.wa.list_messages(chat_jid=self.seed["group_jid"], query="UNLOCKED_DUP_GROUP_TEXT", include_context=True)
+        self.assertIn("UNLOCKED_DUP_GROUP_TEXT", dup_explicit)
+        self.assertNotIn("LOCKED_DUP_SECRET", dup_explicit)
+        self.assertNotIn("Locked Vault Contact", dup_explicit)
+        dup_broad = self.wa.list_messages(query="UNLOCKED_DUP_GROUP_TEXT", include_context=True)
+        self.assertIn("UNLOCKED_DUP_GROUP_TEXT", dup_broad)
+        self.assertNotIn("LOCKED_DUP_SECRET", dup_broad)
 
         match_venues = {m.get("venue") for m in padel_matches}
         self.assertIn("UNLOCKED SYNTH CLUB", match_venues)
@@ -721,6 +736,38 @@ class BridgeVerificationTests(unittest.TestCase):
         )
         self.assertEqual(code, 500, f"allowed staged file should pass staging guard to offline check: {code} {raw}")
         self.assertEqual(json.loads(raw)["message"], "Not connected to WhatsApp")
+
+        # 1b. send_audio_message must validate staging BEFORE ffmpeg conversion and clean up temp output (R6).
+        outside_wav = pathlib.Path(self.env["scratch"]) / "outside.wav"
+        outside_wav.write_bytes(b"RIFF-outside")
+        staged_wav = staging_dir / "staged.wav"
+        staged_wav.write_bytes(b"RIFF-staged")
+        escape_wav = staging_dir / "escape.wav"
+        escape_wav.symlink_to(outside_wav)
+
+        convert_calls: list[tuple[str, str | None]] = []
+        created_temps: list[pathlib.Path] = []
+
+        def _fake_convert(src: str, output_dir=None, **_kwargs):
+            convert_calls.append((src, output_dir))
+            out = pathlib.Path(output_dir) / "converted-synth.ogg"
+            out.write_bytes(b"OggS-synth")
+            created_temps.append(out)
+            return str(out)
+
+        with unittest.mock.patch.object(self.wa.audio, "convert_to_opus_ogg_temp", side_effect=_fake_convert):
+            for bad_audio in (str(outside_wav), str(escape_wav), f"{staging_dir}/../outside.wav"):
+                ok, msg_text = self.wa.send_audio_message(self.seed["alice_jid"], bad_audio)
+                self.assertFalse(ok)
+                self.assertIn("outside allowed staging directory", msg_text)
+            self.assertEqual(convert_calls, [], "refused audio paths must never reach ffmpeg conversion")
+
+            ok, msg_text = self.wa.send_audio_message(self.seed["alice_jid"], str(staged_wav))
+            self.assertFalse(ok)
+            self.assertIn("Not connected to WhatsApp", msg_text)
+            self.assertEqual(len(convert_calls), 1)
+            self.assertEqual(os.path.realpath(convert_calls[0][1]), os.path.realpath(str(staging_dir)))
+            self.assertFalse(created_temps[0].exists(), "temporary converted .ogg must be removed after request")
 
         # 2. Locked @lid alias exclusion in Python MCP reads via sibling synthetic whatsapp.db.
         alias_dir = pathlib.Path(self.env["scratch"]) / "alias-store"
@@ -796,45 +843,140 @@ class BridgeVerificationTests(unittest.TestCase):
         finally:
             self.wa.MESSAGES_DB_PATH = orig_db
 
-        # 3. Account configuration and identity binding verification (no phone leakage).
+        # 3. Account configuration and identity binding verification (R1, R2, R3; no phone leakage).
         default_cfg = self.wa.load_account_config({})
         self.assertTrue(default_cfg.messages_db_path.endswith(os.path.join("whatsapp-bridge", "store", "messages.db")))
         self.assertEqual(default_cfg.api_base_url, "http://localhost:8080/api")
+        self.assertEqual(default_cfg.config_errors, ())
 
-        matched_cfg = self.wa.load_account_config({
+        # 3a. Conflicting store/messages/session overrides fail closed (R1, R3).
+        conflict_cfg = self.wa.load_account_config({
+            "WHATSAPP_STORE_DIR": str(alias_dir),
+            "WHATSAPP_MESSAGES_DB_PATH": self.env["db_path"],
+            "WHATSAPP_API_BASE_URL": f"{self.env['base_url']}/api",
+        })
+        self.assertTrue(conflict_cfg.config_errors)
+        conflict_res = self.wa.verify_account_binding(conflict_cfg, check_bridge=False)
+        self.assertFalse(conflict_res["ok"], conflict_res)
+        self.assertEqual(os.path.realpath(conflict_cfg.session_db_path), os.path.realpath(os.path.join(self.env["store_dir"], "whatsapp.db")))
+
+        ext_sess_cfg = self.wa.load_account_config({
+            "WHATSAPP_STORE_DIR": self.env["store_dir"],
+            "WHATSAPP_SESSION_DB_PATH": str(alias_sess_db),
+        })
+        self.assertTrue(ext_sess_cfg.config_errors)
+        self.assertFalse(self.wa.verify_account_binding(ext_sess_cfg, check_bridge=False)["ok"])
+        saved_ext_sess = os.environ.get("WHATSAPP_SESSION_DB_PATH")
+        try:
+            os.environ["WHATSAPP_SESSION_DB_PATH"] = str(alias_sess_db)
+            self.assertEqual(
+                os.path.realpath(self.wa._session_db_path_for(self.env["db_path"])),
+                os.path.realpath(os.path.join(self.env["store_dir"], "whatsapp.db")),
+            )
+        finally:
+            if saved_ext_sess is None:
+                os.environ.pop("WHATSAPP_SESSION_DB_PATH", None)
+            else:
+                os.environ["WHATSAPP_SESSION_DB_PATH"] = saved_ext_sess
+
+        # 3b. Offline unlinked bridge with WHATSAPP_EXPECTED_JID MUST NOT pass binding or guard (R2).
+        unlinked_cfg = self.wa.load_account_config({
             "WHATSAPP_ACCOUNT": self.env["expected_account"],
             "WHATSAPP_STORE_DIR": str(alias_dir),
             "WHATSAPP_API_BASE_URL": f"{self.env['base_url']}/api",
             "WHATSAPP_EXPECTED_JID": self.env["expected_jid"],
         })
-        matched_res = self.wa.verify_account_binding(matched_cfg, check_bridge=True)
-        self.assertTrue(matched_res["ok"], matched_res)
-        self.assertEqual(matched_res["store_identity_status"], "matched")
-        self.assertIs(matched_res["store_identity_match"], True)
-        self.assertIs(matched_res["bridge_account_match"], True)
-        self.assertNotIn(self.env["expected_phone"], json.dumps(matched_res))
+        unlinked_res = self.wa.verify_account_binding(unlinked_cfg, check_bridge=True)
+        self.assertFalse(unlinked_res["ok"], unlinked_res)
+        self.assertEqual(unlinked_res["store_identity_status"], "matched")
+        self.assertEqual(unlinked_res["bridge_identity_status"], "unlinked")
+        self.assertIs(unlinked_res["bridge_account_match"], True)
+        self.assertNotIn(self.env["expected_phone"], json.dumps(unlinked_res))
 
-        crossed_cfg = self.wa.load_account_config({
-            "WHATSAPP_ACCOUNT": "wrong-account",
+        # 3c. Genuinely matched synthetic status passes; absent account or mismatched store fails both binding and guard (R2, R3).
+        class _FakeStatusResp:
+            def __init__(self, payload: dict):
+                self.status_code = 200
+                self._payload = payload
+            def json(self):
+                return self._payload
+
+        matched_status = {
+            "ok": True,
+            "connected": True,
+            "logged_in": True,
+            "commit": self.env["expected_commit"],
+            "account": self.env["expected_account"],
+            "identity_configured": True,
+            "identity_status": "matched",
+            "identity_match": True,
+        }
+        with unittest.mock.patch.object(self.wa.requests, "get", return_value=_FakeStatusResp(matched_status)):
+            matched_res = self.wa.verify_account_binding(unlinked_cfg, check_bridge=True)
+            self.assertTrue(matched_res["ok"], matched_res)
+            self.assertEqual(matched_res["store_identity_status"], "matched")
+            self.assertEqual(matched_res["bridge_identity_status"], "matched")
+            self.assertIs(matched_res["bridge_identity_match"], True)
+            self.assertIs(matched_res["bridge_account_match"], True)
+            self.assertNotIn(self.env["expected_phone"], json.dumps(matched_res))
+
+        no_acct_status = dict(matched_status)
+        no_acct_status.pop("account")
+        with unittest.mock.patch.object(self.wa.requests, "get", return_value=_FakeStatusResp(no_acct_status)):
+            no_acct_res = self.wa.verify_account_binding(unlinked_cfg, check_bridge=True)
+            self.assertFalse(no_acct_res["ok"], no_acct_res)
+            self.assertIs(no_acct_res["bridge_account_match"], False)
+
+        # Crossed local store + matched bridge must fail BOTH verify_account_binding AND _verify_bridge_account_guard (R3).
+        crossed_store_cfg = self.wa.load_account_config({
+            "WHATSAPP_ACCOUNT": self.env["expected_account"],
             "WHATSAPP_STORE_DIR": str(alias_dir),
             "WHATSAPP_API_BASE_URL": f"{self.env['base_url']}/api",
             "WHATSAPP_EXPECTED_JID": "15550100999@s.whatsapp.net",
         })
-        crossed_res = self.wa.verify_account_binding(crossed_cfg, check_bridge=True)
-        self.assertFalse(crossed_res["ok"], crossed_res)
-        self.assertEqual(crossed_res["store_identity_status"], "mismatch")
-        self.assertIs(crossed_res["store_identity_match"], False)
-        self.assertIs(crossed_res["bridge_account_match"], False)
-        self.assertNotIn(self.env["expected_phone"], json.dumps(crossed_res))
-        self.assertNotIn("15550100999", json.dumps(crossed_res))
+        with unittest.mock.patch.object(self.wa.requests, "get", return_value=_FakeStatusResp(matched_status)):
+            crossed_res = self.wa.verify_account_binding(crossed_store_cfg, check_bridge=True)
+            self.assertFalse(crossed_res["ok"], crossed_res)
+            self.assertEqual(crossed_res["store_identity_status"], "mismatch")
+            self.assertNotIn(self.env["expected_phone"], json.dumps(crossed_res))
+            self.assertNotIn("15550100999", json.dumps(crossed_res))
 
-        # Bridge account guard blocks send_message when WHATSAPP_ACCOUNT mismatches the bridge.
+            saved_env = {k: os.environ.get(k) for k in ("WHATSAPP_EXPECTED_JID", "WHATSAPP_STORE_DIR", "WHATSAPP_MESSAGES_DB_PATH", "WHATSAPP_SESSION_DB_PATH")}
+            orig_db2 = self.wa.MESSAGES_DB_PATH
+            try:
+                self.wa.MESSAGES_DB_PATH = str(alias_msg_db)
+                os.environ["WHATSAPP_EXPECTED_JID"] = "15550100999@s.whatsapp.net"
+                ok, msg_text = self.wa.send_message(self.seed["alice_jid"], "blocked by local mismatch")
+                self.assertFalse(ok)
+                self.assertIn("local session store linked identity", msg_text)
+            finally:
+                self.wa.MESSAGES_DB_PATH = orig_db2
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        # Conflicting WHATSAPP_STORE_DIR vs WHATSAPP_MESSAGES_DB_PATH also blocks send_message guard (R3).
+        saved_store_dir = os.environ.get("WHATSAPP_STORE_DIR")
+        try:
+            os.environ["WHATSAPP_STORE_DIR"] = str(alias_dir)
+            ok, msg_text = self.wa.send_message(self.seed["alice_jid"], "blocked by store conflict")
+            self.assertFalse(ok)
+            self.assertIn("point to different directories", msg_text)
+        finally:
+            if saved_store_dir is None:
+                os.environ.pop("WHATSAPP_STORE_DIR", None)
+            else:
+                os.environ["WHATSAPP_STORE_DIR"] = saved_store_dir
+
+        # Bridge account guard blocks send_message when WHATSAPP_ACCOUNT mismatches the real offline bridge.
         saved_acct = os.environ.get("WHATSAPP_ACCOUNT")
         try:
             os.environ["WHATSAPP_ACCOUNT"] = "wrong-account"
             ok, msg_text = self.wa.send_message(self.seed["alice_jid"], "blocked by guard")
             self.assertFalse(ok)
-            self.assertIn("account mismatch", msg_text.lower())
+            self.assertIn("does not match expected", msg_text.lower())
         finally:
             if saved_acct is None:
                 os.environ.pop("WHATSAPP_ACCOUNT", None)
@@ -879,6 +1021,8 @@ def main() -> int:
 
     if os.path.realpath(wa_mod.MESSAGES_DB_PATH) != env["db_path"]:
         raise RuntimeError(f"whatsapp.MESSAGES_DB_PATH mismatch: {wa_mod.MESSAGES_DB_PATH}")
+    if not os.path.realpath(wa_mod.SESSION_DB_PATH).startswith(env["scratch"] + os.sep):
+        raise RuntimeError(f"whatsapp.SESSION_DB_PATH outside scratch: {wa_mod.SESSION_DB_PATH}")
     BridgeVerificationTests.env = env
     BridgeVerificationTests.wa = wa_mod
 

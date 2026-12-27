@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,29 +19,37 @@ import (
 
 type fakeDownloadClient struct {
 	lidMap        map[string]types.JID
+	resolvePNErr  error
+	lookupLIDErr  error
 	downloadCalls int
 	payload       []byte
 }
 
-func (f *fakeDownloadClient) ResolveChatJID(jid types.JID) types.JID {
-	if jid.Server == types.HiddenUserServer && f.lidMap != nil {
-		if pn, ok := f.lidMap[jid.ToNonAD().String()]; ok {
-			return pn
+func (f *fakeDownloadClient) ResolvePNForLID(lid types.JID) (types.JID, bool, error) {
+	if f.resolvePNErr != nil {
+		return types.JID{}, false, f.resolvePNErr
+	}
+	if f.lidMap != nil {
+		if pn, ok := f.lidMap[lid.ToNonAD().String()]; ok && !pn.IsEmpty() {
+			return pn, true, nil
 		}
 	}
-	return jid
+	return types.JID{}, false, nil
 }
 
-func (f *fakeDownloadClient) LookupLIDForPN(pn types.JID) (types.JID, bool) {
+func (f *fakeDownloadClient) LookupLIDForPN(pn types.JID) (types.JID, bool, error) {
+	if f.lookupLIDErr != nil {
+		return types.JID{}, false, f.lookupLIDErr
+	}
 	pnStr := pn.ToNonAD().String()
 	for lidStr, mappedPN := range f.lidMap {
 		if mappedPN.ToNonAD().String() == pnStr {
 			if lid, err := types.ParseJID(lidStr); err == nil && !lid.IsEmpty() {
-				return lid, true
+				return lid, true, nil
 			}
 		}
 	}
-	return types.JID{}, false
+	return types.JID{}, false, nil
 }
 
 func (f *fakeDownloadClient) Download(_ context.Context, _ whatsmeow.DownloadableMessage) ([]byte, error) {
@@ -510,5 +519,133 @@ func TestPairingQRPermissionsAndLifecycle(t *testing.T) {
 	// Idempotent removal when already logged in and no file exists.
 	if err := removePairingQR(dir); err != nil {
 		t.Fatalf("removePairingQR on missing file: %v", err)
+	}
+}
+
+func TestLockedGuardFailsClosedOnAliasLookupError(t *testing.T) {
+	origStoreDir := storeDir
+	dir := t.TempDir()
+	storeDir = dir
+	t.Cleanup(func() { storeDir = origStoreDir })
+	allowUnauthenticatedForTest(t)
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	ts := time.Unix(1700030000, 0).UTC()
+	pnChat := "15550100450@s.whatsapp.net"
+	lidChat := "910000000450@lid"
+	if err := store.StoreChat(pnChat, "Unlocked PN", ts); err != nil {
+		t.Fatalf("StoreChat pn: %v", err)
+	}
+	if err := store.StoreChat(lidChat, "Unlocked LID", ts); err != nil {
+		t.Fatalf("StoreChat lid: %v", err)
+	}
+	if err := store.StoreMessage(
+		"m-err-dl", pnChat, "15550100450", "caption", ts, false,
+		"image", "img.jpg", "https://mmg.whatsapp.net/v/t62/synth.enc?ccb=11-4",
+		[]byte{1}, []byte{2}, []byte{3}, 8,
+	); err != nil {
+		t.Fatalf("StoreMessage: %v", err)
+	}
+	if err := store.StoreMessage(
+		"m-err-lid-dl", lidChat, "910000000450", "caption", ts, false,
+		"image", "img2.jpg", "https://mmg.whatsapp.net/v/t62/synth.enc?ccb=11-4",
+		[]byte{1}, []byte{2}, []byte{3}, 8,
+	); err != nil {
+		t.Fatalf("StoreMessage lid: %v", err)
+	}
+
+	lookupErr := errors.New("simulated lid_map read failure")
+
+	// 1. /api/download fails closed on both PN->LID and LID->PN lookup errors.
+	dlClient := &fakeDownloadClient{
+		lookupLIDErr: lookupErr,
+		resolvePNErr: lookupErr,
+		payload:      []byte("bytes"),
+	}
+	dlHandler := newDownloadHandler(dlClient, store)
+	for _, tc := range []struct {
+		id   string
+		chat string
+	}{
+		{"m-err-dl", pnChat},
+		{"m-err-lid-dl", lidChat},
+	} {
+		body, _ := json.Marshal(DownloadMediaRequest{MessageID: tc.id, ChatJID: tc.chat})
+		rec := httptest.NewRecorder()
+		dlHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/download", bytes.NewReader(body)))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("/api/download %s on lookup error: code = %d, want 500 (body=%s)", tc.chat, rec.Code, rec.Body.String())
+		}
+	}
+	if dlClient.downloadCalls != 0 {
+		t.Fatalf("downloadCalls on lookup error = %d, want 0", dlClient.downloadCalls)
+	}
+
+	// Clearing the lookup errors allows the legitimately unmapped unlocked control.
+	dlClient.lookupLIDErr = nil
+	dlClient.resolvePNErr = nil
+	okBody, _ := json.Marshal(DownloadMediaRequest{MessageID: "m-err-dl", ChatJID: pnChat})
+	okRec := httptest.NewRecorder()
+	dlHandler.ServeHTTP(okRec, httptest.NewRequest(http.MethodPost, "/api/download", bytes.NewReader(okBody)))
+	if okRec.Code != http.StatusOK || dlClient.downloadCalls != 1 {
+		t.Fatalf("unlocked unmapped control failed: code=%d calls=%d body=%s", okRec.Code, dlClient.downloadCalls, okRec.Body.String())
+	}
+
+	// 2. /api/refetch-caption fails closed on alias lookup errors without sending peer messages.
+	bfClient := &fakeBackfillClient{
+		connected:    true,
+		loggedIn:     true,
+		lookupLIDErr: lookupErr,
+		resolvePNErr: lookupErr,
+	}
+	capHandler := newRefetchCaptionHandler(bfClient, store)
+	capRec := httptest.NewRecorder()
+	capReq := httptest.NewRequest(http.MethodPost, "/api/refetch-caption", strings.NewReader(
+		`{"messages":[{"chat_jid":"`+pnChat+`","message_id":"m1"},{"chat_jid":"`+lidChat+`","message_id":"m2"}]}`,
+	))
+	capHandler.ServeHTTP(capRec, capReq)
+	if capRec.Code != http.StatusOK {
+		t.Fatalf("/api/refetch-caption code = %d, want 200", capRec.Code)
+	}
+	var capResp struct {
+		Results []struct {
+			Source string `json:"source"`
+			Error  string `json:"error"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(capRec.Body.Bytes(), &capResp); err != nil {
+		t.Fatalf("decode refetch-caption: %v", err)
+	}
+	for i, res := range capResp.Results {
+		if res.Source != "not_fetched" || !strings.Contains(res.Error, "failed to check chat lock status") {
+			t.Fatalf("refetch result[%d] = %+v, want lock check error", i, res)
+		}
+	}
+	if len(bfClient.unavailableCalls) != 0 || len(bfClient.historyCalls) != 0 {
+		t.Fatalf("refetch-caption sent peer messages despite alias lookup error")
+	}
+
+	// 3. /api/backfill-vcard fails closed on alias lookup errors without sending peer messages.
+	bfHandler := newBackfillVCardHandler(bfClient, store, fastBackfillConfig(time.Unix(1700030100, 0).UTC()))
+	bfRec := postBackfill(bfHandler, `{"targets":[{"chat_jid":"`+pnChat+`","message_id":"m1"},{"chat_jid":"`+lidChat+`","message_id":"m2"}]}`, nil)
+	if bfRec.Code != http.StatusOK {
+		t.Fatalf("/api/backfill-vcard code = %d, want 200", bfRec.Code)
+	}
+	var bfResp BackfillVCardResponse
+	if err := json.Unmarshal(bfRec.Body.Bytes(), &bfResp); err != nil {
+		t.Fatalf("decode backfill: %v", err)
+	}
+	for i, res := range bfResp.Results {
+		if res.Status != "error" || !strings.Contains(res.Error, "failed to check chat lock status") {
+			t.Fatalf("backfill result[%d] = %+v, want lock check error", i, res)
+		}
+	}
+	if len(bfClient.unavailableCalls) != 0 || len(bfClient.historyCalls) != 0 {
+		t.Fatalf("backfill-vcard sent peer messages despite alias lookup error")
 	}
 }

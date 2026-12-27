@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Never route isolated loopback traffic through inherited proxy settings.
+# Never route isolated loopback traffic through inherited proxy settings,
+# and clear any inherited WhatsApp account/store env vars before isolation setup.
 unset http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+unset WHATSAPP_STORE_DIR WHATSAPP_MESSAGES_DB_PATH WHATSAPP_SESSION_DB_PATH WHATSAPP_API_BASE_URL
+unset WHATSAPP_BRIDGE_ENV WHATSAPP_PORT WHATSAPP_ACCOUNT WHATSAPP_EXPECTED_JID WHATSAPP_MEDIA_STAGING_DIR
+unset BRIDGE_TOKEN BRIDGE_TOKEN_MODE BRIDGE_ALLOW_UNAUTHENTICATED
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
@@ -121,6 +125,8 @@ done
 [ -n "$LISTEN_URL" ] || { echo "ERROR: timed out waiting for listening URL" >&2; cat "$BRIDGE_LOG" >&2 || true; exit 1; }
 
 # 3. Run Python E2E suite (validates bridge identity before seeding, drives HTTP + SQLite WAL + whatsapp.py).
+# Note: WHATSAPP_EXPECTED_JID is passed as VERIFY_EXPECTED_JID so offline unlinked bridge calls in
+# test_04 verify positive account match, while test_06 tests expected-identity verification explicitly.
 HOME="$SCRATCH/home" \
 VERIFY_SCRATCH_DIR="$SCRATCH" \
 VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR" \
@@ -129,13 +135,14 @@ VERIFY_BRIDGE_BIN="$SCRATCH/whatsapp-bridge" \
 VERIFY_BASE_URL="$LISTEN_URL" \
 VERIFY_EXPECTED_COMMIT="$BUILD_COMMIT" \
 VERIFY_EXPECTED_PHONE="$SYNTHETIC_EXPECTED_PHONE" \
+VERIFY_EXPECTED_JID="$SYNTHETIC_EXPECTED_JID" \
 VERIFY_FILE_TOKEN="$SYNTHETIC_FILE_TOKEN" \
 WHATSAPP_STORE_DIR="$SCRATCH/store" \
 WHATSAPP_MESSAGES_DB_PATH="$SCRATCH/store/messages.db" \
+WHATSAPP_SESSION_DB_PATH="$SCRATCH/store/whatsapp.db" \
 WHATSAPP_API_BASE_URL="${LISTEN_URL}/api" \
 WHATSAPP_BRIDGE_ENV="$SYNTHETIC_BRIDGE_ENV" \
 WHATSAPP_ACCOUNT="$SYNTHETIC_ACCOUNT" \
-WHATSAPP_EXPECTED_JID="$SYNTHETIC_EXPECTED_JID" \
 WHATSAPP_MEDIA_STAGING_DIR="$SCRATCH/staging" \
 BRIDGE_TOKEN="$SYNTHETIC_ENV_TOKEN" \
 "$PYTHON_BIN" "$SCRIPT_DIR/verify_e2e.py" || EXIT_STATUS=$?

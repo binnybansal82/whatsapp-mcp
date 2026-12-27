@@ -118,7 +118,8 @@ type vcardBackfillClient interface {
 	IsConnected() bool
 	IsLoggedIn() bool
 	ResolveChatJID(jid types.JID) types.JID
-	LookupLIDForPN(pn types.JID) (types.JID, bool)
+	ResolvePNForLID(lid types.JID) (types.JID, bool, error)
+	LookupLIDForPN(pn types.JID) (types.JID, bool, error)
 	GenerateMessageID() types.MessageID
 	BuildUnavailableMessageRequest(chat, sender types.JID, id string) *waProto.Message
 	BuildHistorySyncRequest(lastKnownMessageInfo *types.MessageInfo, count int) *waProto.Message
@@ -141,7 +142,11 @@ func (c whatsmeowBackfillClient) ResolveChatJID(jid types.JID) types.JID {
 	return resolveToPN(c.client, jid)
 }
 
-func (c whatsmeowBackfillClient) LookupLIDForPN(pn types.JID) (types.JID, bool) {
+func (c whatsmeowBackfillClient) ResolvePNForLID(lid types.JID) (types.JID, bool, error) {
+	return whatsmeowLIDResolver{client: c.client}.ResolvePNForLID(lid)
+}
+
+func (c whatsmeowBackfillClient) LookupLIDForPN(pn types.JID) (types.JID, bool, error) {
 	return whatsmeowLIDResolver{client: c.client}.LookupLIDForPN(pn)
 }
 

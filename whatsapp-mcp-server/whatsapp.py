@@ -31,27 +31,46 @@ class AccountConfig:
     expected_identity: str
     bridge_env_path: str
     media_staging_dir: str
+    config_errors: Tuple[str, ...] = ()
 
 
 def load_account_config(env: Optional[Mapping[str, str]] = None) -> AccountConfig:
     """Resolve explicit account configuration (store, API address, expected
     linked identity, and staging dir), falling back to legacy defaults when
-    unset."""
+    unset. Conflicting store/messages/session overrides are recorded in
+    config_errors so binding checks fail closed."""
     src = os.environ if env is None else env
     account = src.get("WHATSAPP_ACCOUNT", "").strip()
     raw_store_dir = src.get("WHATSAPP_STORE_DIR", "").strip()
     raw_messages_db = src.get("WHATSAPP_MESSAGES_DB_PATH", "").strip()
     raw_session_db = src.get("WHATSAPP_SESSION_DB_PATH", "").strip()
+    config_errors: List[str] = []
 
-    if raw_store_dir:
-        store_dir = raw_store_dir
-    elif raw_messages_db:
-        store_dir = os.path.dirname(os.path.abspath(raw_messages_db))
+    if raw_messages_db:
+        messages_db_path = raw_messages_db
+        effective_store_dir = os.path.dirname(os.path.abspath(messages_db_path))
+        if raw_store_dir and os.path.realpath(raw_store_dir) != os.path.realpath(
+            effective_store_dir
+        ):
+            config_errors.append(
+                "WHATSAPP_STORE_DIR and WHATSAPP_MESSAGES_DB_PATH point to different directories"
+            )
+    elif raw_store_dir:
+        effective_store_dir = raw_store_dir
+        messages_db_path = os.path.join(effective_store_dir, "messages.db")
     else:
-        store_dir = _DEFAULT_STORE_DIR
+        effective_store_dir = _DEFAULT_STORE_DIR
+        messages_db_path = os.path.join(effective_store_dir, "messages.db")
 
-    messages_db_path = raw_messages_db or os.path.join(store_dir, "messages.db")
-    session_db_path = raw_session_db or os.path.join(store_dir, "whatsapp.db")
+    if raw_session_db:
+        session_db_path = raw_session_db
+        session_dir = os.path.dirname(os.path.abspath(session_db_path))
+        if os.path.realpath(session_dir) != os.path.realpath(effective_store_dir):
+            config_errors.append(
+                "WHATSAPP_SESSION_DB_PATH points outside the effective messages.db directory"
+            )
+    else:
+        session_db_path = os.path.join(effective_store_dir, "whatsapp.db")
 
     raw_api_url = src.get("WHATSAPP_API_BASE_URL", "").strip()
     if raw_api_url:
@@ -67,18 +86,19 @@ def load_account_config(env: Optional[Mapping[str, str]] = None) -> AccountConfi
     bridge_env_path = src.get("WHATSAPP_BRIDGE_ENV", "").strip() or _DEFAULT_BRIDGE_ENV_PATH
     media_staging_dir = (
         src.get("WHATSAPP_MEDIA_STAGING_DIR", "").strip()
-        or os.path.join(store_dir, "staging")
+        or os.path.join(effective_store_dir, "staging")
     )
 
     return AccountConfig(
         account=account,
-        store_dir=store_dir,
+        store_dir=effective_store_dir,
         messages_db_path=messages_db_path,
         session_db_path=session_db_path,
         api_base_url=api_base_url,
         expected_identity=expected_identity,
         bridge_env_path=bridge_env_path,
         media_staging_dir=media_staging_dir,
+        config_errors=tuple(config_errors),
     )
 
 
@@ -132,12 +152,13 @@ def _connect_readonly(db_path: Optional[str] = None) -> sqlite3.Connection:
 
 def _session_db_path_for(messages_db_path: Optional[str] = None) -> str:
     resolved_msg = messages_db_path if messages_db_path is not None else MESSAGES_DB_PATH
+    msg_dir = os.path.dirname(os.path.abspath(resolved_msg))
     explicit_session = os.environ.get("WHATSAPP_SESSION_DB_PATH", "").strip()
-    if explicit_session and os.path.abspath(resolved_msg) == os.path.abspath(
-        ACCOUNT_CONFIG.messages_db_path
-    ):
-        return explicit_session
-    return os.path.join(os.path.dirname(os.path.abspath(resolved_msg)), "whatsapp.db")
+    if explicit_session:
+        session_dir = os.path.dirname(os.path.abspath(explicit_session))
+        if os.path.realpath(session_dir) == os.path.realpath(msg_dir):
+            return explicit_session
+    return os.path.join(msg_dir, "whatsapp.db")
 
 
 def _get_locked_chat_jids(
@@ -252,9 +273,11 @@ def verify_account_binding(
     timeout: float = 5.0,
 ) -> dict:
     """Verify that the local store, bridge API address, and expected linked
-    identity belong together without exposing any phone number."""
+    identity belong together without exposing any phone number. Requires
+    positive identity evidence when expected_identity is configured and a
+    present, matching bridge account label when account is configured."""
     cfg = config if config is not None else load_account_config()
-    errors: List[str] = []
+    errors: List[str] = list(cfg.config_errors)
 
     exp_norm = _normalize_identity(cfg.expected_identity)
     if not exp_norm:
@@ -266,13 +289,18 @@ def verify_account_binding(
         if not linked_norm:
             store_status = "unlinked"
             store_match = None
+            errors.append(
+                "local session store is not linked; expected identity cannot be verified"
+            )
         elif hmac.compare_digest(linked_norm, exp_norm):
             store_status = "matched"
             store_match = True
         else:
             store_status = "mismatch"
             store_match = False
-            errors.append("local session store linked identity does not match expected identity")
+            errors.append(
+                "local session store linked identity does not match expected identity"
+            )
 
     bridge_status = "skipped"
     bridge_match: Optional[bool] = None
@@ -289,19 +317,31 @@ def verify_account_binding(
                 body = resp.json()
                 bridge_status = str(body.get("identity_status", "unknown"))
                 bridge_match = body.get("identity_match")
-                reported_account = body.get("account", "")
-                if cfg.account and reported_account:
-                    bridge_account_match = reported_account == cfg.account
-                    if not bridge_account_match:
+                reported_account = str(body.get("account") or "").strip()
+                if cfg.account:
+                    if not reported_account:
+                        bridge_account_match = False
+                        errors.append(
+                            f"bridge did not report expected account {cfg.account!r}"
+                        )
+                    elif reported_account != cfg.account:
+                        bridge_account_match = False
                         errors.append(
                             f"bridge account {reported_account!r} does not match expected {cfg.account!r}"
                         )
-                elif cfg.account:
-                    bridge_account_match = None
+                    else:
+                        bridge_account_match = True
                 if bridge_match is False or bridge_status == "mismatch":
                     errors.append("bridge linked identity does not match expected identity")
-                elif exp_norm and not body.get("identity_configured", False):
-                    errors.append("bridge does not have WHATSAPP_EXPECTED_JID configured")
+                elif exp_norm:
+                    if not body.get("identity_configured", False):
+                        errors.append(
+                            "bridge does not have WHATSAPP_EXPECTED_JID configured"
+                        )
+                    elif bridge_match is not True or bridge_status != "matched":
+                        errors.append(
+                            f"bridge linked identity is not verified (status={bridge_status})"
+                        )
         except (requests.RequestException, ValueError) as exc:
             bridge_status = "unreachable"
             errors.append(f"bridge status check failed: {exc}")
@@ -318,34 +358,95 @@ def verify_account_binding(
     }
 
 
+def _effective_runtime_config() -> AccountConfig:
+    env = dict(os.environ)
+    if MESSAGES_DB_PATH != ACCOUNT_CONFIG.messages_db_path:
+        env["WHATSAPP_MESSAGES_DB_PATH"] = MESSAGES_DB_PATH
+        env.pop("WHATSAPP_STORE_DIR", None)
+        env.pop("WHATSAPP_SESSION_DB_PATH", None)
+    if WHATSAPP_API_BASE_URL != ACCOUNT_CONFIG.api_base_url:
+        env["WHATSAPP_API_BASE_URL"] = WHATSAPP_API_BASE_URL
+    if "WHATSAPP_ACCOUNT" not in env and WHATSAPP_ACCOUNT:
+        env["WHATSAPP_ACCOUNT"] = WHATSAPP_ACCOUNT
+    if "WHATSAPP_EXPECTED_JID" not in env and WHATSAPP_EXPECTED_JID:
+        env["WHATSAPP_EXPECTED_JID"] = WHATSAPP_EXPECTED_JID
+    if (
+        "WHATSAPP_MEDIA_STAGING_DIR" not in env
+        and WHATSAPP_MEDIA_STAGING_DIR != ACCOUNT_CONFIG.media_staging_dir
+    ):
+        env["WHATSAPP_MEDIA_STAGING_DIR"] = WHATSAPP_MEDIA_STAGING_DIR
+    return load_account_config(env)
+
+
 def _verify_bridge_account_guard() -> Tuple[bool, str]:
-    """When WHATSAPP_ACCOUNT or WHATSAPP_EXPECTED_JID is configured, check
-    /api/status before mutating/downloading to block crossed-account calls."""
-    account = os.environ.get("WHATSAPP_ACCOUNT", WHATSAPP_ACCOUNT).strip()
-    expected = os.environ.get("WHATSAPP_EXPECTED_JID", WHATSAPP_EXPECTED_JID).strip()
-    if not account and not expected:
+    """When WHATSAPP_ACCOUNT, WHATSAPP_EXPECTED_JID, or conflicting store paths
+    are configured, enforce the full account binding check before mutating or
+    downloading."""
+    cfg = _effective_runtime_config()
+    if not (cfg.account or cfg.expected_identity or cfg.config_errors):
         return True, ""
 
-    status_url = f"{WHATSAPP_API_BASE_URL.rstrip('/')}/status"
-    try:
-        resp = requests.get(status_url, allow_redirects=False, timeout=5.0)
-        if resp.status_code != 200:
-            return False, f"Bridge status check failed: HTTP {resp.status_code}"
-        body = resp.json()
-    except (requests.RequestException, ValueError) as exc:
-        return False, f"Bridge status check failed: {exc}"
-
-    reported_account = body.get("account", "")
-    if account and reported_account and reported_account != account:
+    result = verify_account_binding(cfg, check_bridge=True, timeout=5.0)
+    if not result["ok"]:
         return (
             False,
-            f"Bridge account mismatch: expected {account!r}, bridge reports {reported_account!r}",
+            "Bridge account/identity verification failed: "
+            + "; ".join(result["errors"]),
         )
-    if body.get("identity_match") is False or body.get("identity_status") == "mismatch":
-        return False, "Bridge linked identity mismatch (crossed account)"
-    if expected and not body.get("identity_configured", False):
-        return False, "Bridge does not have WHATSAPP_EXPECTED_JID configured"
     return True, ""
+
+
+def _is_path_strictly_inside(target: str, root: str) -> bool:
+    try:
+        rel = os.path.relpath(target, root)
+    except ValueError:
+        return False
+    if rel in (".", "..") or os.path.isabs(rel):
+        return False
+    return not rel.startswith(".." + os.sep)
+
+
+def _validate_staged_media_path(
+    media_path: str, staging_dir: Optional[str] = None
+) -> Tuple[bool, str, str]:
+    """Confirm media_path is an absolute regular file inside the configured
+    staging directory (with no '..' segments or escaping symlinks)."""
+    if not media_path or not media_path.strip() or "\x00" in media_path:
+        return False, "", "media_path is outside allowed staging directory"
+    if not os.path.isabs(media_path):
+        return False, "", "media_path is outside allowed staging directory"
+    if ".." in media_path.replace("\\", "/").split("/"):
+        return False, "", "media_path is outside allowed staging directory"
+
+    raw_staging = (
+        staging_dir
+        if staging_dir is not None
+        else _effective_runtime_config().media_staging_dir
+    )
+    if not raw_staging or not raw_staging.strip():
+        return False, "", "media_path is outside allowed staging directory"
+    abs_root = os.path.abspath(raw_staging)
+    if not os.path.isdir(abs_root):
+        return False, "", "media_path is outside allowed staging directory"
+    real_root = os.path.realpath(abs_root)
+    if not os.path.isdir(real_root):
+        return False, "", "media_path is outside allowed staging directory"
+
+    norm_target = os.path.normpath(media_path)
+    if not (
+        _is_path_strictly_inside(norm_target, abs_root)
+        or _is_path_strictly_inside(norm_target, real_root)
+    ):
+        return False, "", "media_path is outside allowed staging directory"
+
+    if os.path.islink(norm_target) and not os.path.exists(norm_target):
+        return False, "", "media_path is outside allowed staging directory"
+    real_target = os.path.realpath(norm_target)
+    if not _is_path_strictly_inside(real_target, real_root):
+        return False, "", "media_path is outside allowed staging directory"
+    if not os.path.isfile(real_target):
+        return False, "", f"Media file not found: {media_path}"
+    return True, real_root, ""
 
 
 def _bridge_headers() -> dict:
@@ -405,18 +506,20 @@ def get_sender_name(sender_jid: str) -> str:
     try:
         conn = _connect_readonly()
         cursor = conn.cursor()
+        locked_jids = _get_locked_chat_jids(conn)
+        lock_sql, lock_params = _locked_clause("", locked_jids)
         
-        # First try matching by exact JID
-        cursor.execute("""
+        # First try matching by exact JID (excluding locked chats and aliases)
+        cursor.execute(f"""
             SELECT name
             FROM chats
-            WHERE jid = ?
+            WHERE jid = ? AND {lock_sql}
             LIMIT 1
-        """, (sender_jid,))
+        """, (sender_jid, *lock_params))
         
         result = cursor.fetchone()
         
-        # If no result, try looking for the number within JIDs
+        # If no result, try looking for the number within unlocked JIDs
         if not result:
             # Extract the phone number part if it's a JID
             if '@' in sender_jid:
@@ -424,12 +527,12 @@ def get_sender_name(sender_jid: str) -> str:
             else:
                 phone_part = sender_jid
                 
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT name
                 FROM chats
-                WHERE jid LIKE ?
+                WHERE jid LIKE ? AND {lock_sql}
                 LIMIT 1
-            """, (f"%{phone_part}%",))
+            """, (f"%{phone_part}%", *lock_params))
             
             result = cursor.fetchone()
         
@@ -562,14 +665,15 @@ def list_messages(
             result.append(message)
             
         if include_context and result:
-            # Add context for each message
+            # Add context for each message, always scoped to the message's own chat_jid
             messages_with_context = []
             for msg in result:
                 context = _get_message_context(
                     msg.id,
                     context_before,
                     context_after,
-                    allow_locked=bool(chat_jid),
+                    allow_locked=bool(chat_jid) and msg.chat_jid == chat_jid,
+                    chat_jid=msg.chat_jid,
                 )
                 messages_with_context.extend(context.before)
                 messages_with_context.append(context.message)
@@ -593,6 +697,7 @@ def _get_message_context(
     before: int = 5,
     after: int = 5,
     allow_locked: bool = False,
+    chat_jid: Optional[str] = None,
 ) -> MessageContext:
     """Get context around a specific message, excluding locked chats unless
     explicitly permitted for single-chat list_messages(chat_jid=...)."""
@@ -600,20 +705,29 @@ def _get_message_context(
         conn = _connect_readonly()
         cursor = conn.cursor()
 
+        permit_locked = allow_locked and chat_jid is not None
         lock_sql = ""
         lock_params: List[str] = []
-        if not allow_locked:
+        if not permit_locked:
             locked_jids = _get_locked_chat_jids(conn)
             clause, lock_params = _locked_clause("chats", locked_jids)
             lock_sql = f" AND {clause}"
+
+        target_where = ["messages.id = ?"]
+        target_params: List[object] = [message_id]
+        if chat_jid is not None:
+            target_where.append("messages.chat_jid = ?")
+            target_params.append(chat_jid)
+        target_sql = " AND ".join(target_where) + lock_sql
+        target_params.extend(lock_params)
 
         # Get the target message first
         cursor.execute(f"""
             SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
-            WHERE messages.id = ?{lock_sql}
-        """, (message_id, *lock_params))
+            WHERE {target_sql}
+        """, tuple(target_params))
         msg_data = cursor.fetchone()
         
         if not msg_data:
@@ -1253,6 +1367,7 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         return False, f"Unexpected error: {str(e)}"
 
 def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
+    converted_path: Optional[str] = None
     try:
         # Validate input
         if not recipient:
@@ -1260,28 +1375,29 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
         
         if not media_path:
             return False, "Media path must be provided"
-        
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
+
+        staged_ok, real_staging_dir, stage_err = _validate_staged_media_path(media_path)
+        if not staged_ok:
+            return False, stage_err
 
         ok, guard_err = _verify_bridge_account_guard()
         if not ok:
             return False, guard_err
 
+        send_path = media_path
         if not media_path.endswith(".ogg"):
             try:
-                staging_dir = os.environ.get(
-                    "WHATSAPP_MEDIA_STAGING_DIR", WHATSAPP_MEDIA_STAGING_DIR
-                ).strip()
-                output_dir = staging_dir if staging_dir and os.path.isdir(staging_dir) else None
-                media_path = audio.convert_to_opus_ogg_temp(media_path, output_dir=output_dir)
+                converted_path = audio.convert_to_opus_ogg_temp(
+                    media_path, output_dir=real_staging_dir
+                )
+                send_path = converted_path
             except Exception as e:
                 return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
         
         url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {
             "recipient": recipient,
-            "media_path": media_path
+            "media_path": send_path
         }
         
         response = requests.post(url, json=payload, headers=_bridge_headers(), allow_redirects=False)
@@ -1299,6 +1415,12 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
         return False, f"Error parsing response: {response.text}"
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
+    finally:
+        if converted_path and os.path.exists(converted_path):
+            try:
+                os.unlink(converted_path)
+            except OSError:
+                pass
 
 def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     """Download media from a message and return the local file path.

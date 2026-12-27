@@ -106,31 +106,45 @@ var (
 )
 
 type lidResolver interface {
-	ResolveChatJID(jid types.JID) types.JID
-	LookupLIDForPN(pn types.JID) (types.JID, bool)
+	ResolvePNForLID(lid types.JID) (types.JID, bool, error)
+	LookupLIDForPN(pn types.JID) (types.JID, bool, error)
 }
 
 type whatsmeowLIDResolver struct {
 	client *whatsmeow.Client
 }
 
-func (r whatsmeowLIDResolver) ResolveChatJID(jid types.JID) types.JID {
-	return resolveToPN(r.client, jid)
+func (r whatsmeowLIDResolver) ResolvePNForLID(lid types.JID) (types.JID, bool, error) {
+	if r.client == nil || r.client.Store == nil || r.client.Store.LIDs == nil {
+		return types.JID{}, false, nil
+	}
+	pn, err := r.client.Store.LIDs.GetPNForLID(context.Background(), lid)
+	if err != nil {
+		return types.JID{}, false, err
+	}
+	if pn.IsEmpty() {
+		return types.JID{}, false, nil
+	}
+	return pn, true, nil
 }
 
-func (r whatsmeowLIDResolver) LookupLIDForPN(pn types.JID) (types.JID, bool) {
+func (r whatsmeowLIDResolver) LookupLIDForPN(pn types.JID) (types.JID, bool, error) {
 	if r.client == nil || r.client.Store == nil || r.client.Store.LIDs == nil {
-		return types.JID{}, false
+		return types.JID{}, false, nil
 	}
 	lid, err := r.client.Store.LIDs.GetLIDForPN(context.Background(), pn)
-	if err != nil || lid.IsEmpty() {
-		return types.JID{}, false
+	if err != nil {
+		return types.JID{}, false, err
 	}
-	return lid, true
+	if lid.IsEmpty() {
+		return types.JID{}, false, nil
+	}
+	return lid, true, nil
 }
 
 // isChatLocked reports whether rawChatJID, its non-AD form, or its resolved
-// PN/@lid alias is marked locked in messages.db.
+// PN/@lid alias is marked locked in messages.db. Alias lookup errors fail
+// closed by returning an error rather than treating the alias as absent.
 func isChatLocked(resolver lidResolver, store *MessageStore, rawChatJID string) (bool, error) {
 	if store == nil || store.db == nil {
 		return false, errors.New("message store unavailable")
@@ -155,10 +169,19 @@ func isChatLocked(resolver lidResolver, store *MessageStore, rawChatJID string) 
 		addCandidate(nonAD.String())
 		if resolver != nil {
 			if nonAD.Server == types.HiddenUserServer {
-				resolved := resolver.ResolveChatJID(nonAD).ToNonAD()
-				addCandidate(resolved.String())
+				pn, ok, err := resolver.ResolvePNForLID(nonAD)
+				if err != nil {
+					return false, fmt.Errorf("resolve PN for LID alias: %w", err)
+				}
+				if ok && !pn.IsEmpty() {
+					addCandidate(pn.ToNonAD().String())
+				}
 			} else if nonAD.Server == types.DefaultUserServer {
-				if lid, ok := resolver.LookupLIDForPN(nonAD); ok && !lid.IsEmpty() {
+				lid, ok, err := resolver.LookupLIDForPN(nonAD)
+				if err != nil {
+					return false, fmt.Errorf("resolve LID for PN alias: %w", err)
+				}
+				if ok && !lid.IsEmpty() {
 					addCandidate(lid.ToNonAD().String())
 				}
 			}

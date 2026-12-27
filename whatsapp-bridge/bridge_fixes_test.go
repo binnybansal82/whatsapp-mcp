@@ -761,6 +761,8 @@ type fakeBackfillClient struct {
 	connected        bool
 	loggedIn         bool
 	lidMap           map[string]types.JID
+	resolvePNErr     error
+	lookupLIDErr     error
 	unavailableCalls []fakeUnavailableCall
 	historyCalls     []fakeHistoryCall
 	onUnavailable    func(chat, sender types.JID, id string) error
@@ -779,16 +781,31 @@ func (f *fakeBackfillClient) ResolveChatJID(jid types.JID) types.JID {
 	return jid
 }
 
-func (f *fakeBackfillClient) LookupLIDForPN(pn types.JID) (types.JID, bool) {
+func (f *fakeBackfillClient) ResolvePNForLID(lid types.JID) (types.JID, bool, error) {
+	if f.resolvePNErr != nil {
+		return types.JID{}, false, f.resolvePNErr
+	}
+	if f.lidMap != nil {
+		if pn, ok := f.lidMap[lid.ToNonAD().String()]; ok && !pn.IsEmpty() {
+			return pn, true, nil
+		}
+	}
+	return types.JID{}, false, nil
+}
+
+func (f *fakeBackfillClient) LookupLIDForPN(pn types.JID) (types.JID, bool, error) {
+	if f.lookupLIDErr != nil {
+		return types.JID{}, false, f.lookupLIDErr
+	}
 	pnStr := pn.ToNonAD().String()
 	for lidStr, mappedPN := range f.lidMap {
 		if mappedPN.ToNonAD().String() == pnStr {
 			if lid, err := types.ParseJID(lidStr); err == nil && !lid.IsEmpty() {
-				return lid, true
+				return lid, true, nil
 			}
 		}
 	}
-	return types.JID{}, false
+	return types.JID{}, false, nil
 }
 
 func (f *fakeBackfillClient) GenerateMessageID() types.MessageID {
