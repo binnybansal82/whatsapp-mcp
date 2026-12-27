@@ -20,12 +20,12 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
-import importlib.util
 import io
 import json
 import os
 import pathlib
 import re
+import runpy
 import shlex
 import sqlite3
 import subprocess
@@ -51,6 +51,8 @@ class _StubFastMCP:
     def __init__(self, name: str) -> None:
         self.name = name
         self.tools: dict[str, object] = {}
+        self.run_called = False
+        self.tools_at_run: dict[str, object] = {}
 
     def tool(self, *args, **kwargs):
         if len(args) == 1 and callable(args[0]) and not kwargs:
@@ -72,12 +74,14 @@ class _StubFastMCP:
             raise AssertionError(f"Duplicate MCP tool registration: {tool_name!r}")
         self.tools[tool_name] = fn
 
-    def run(self, *args, **kwargs) -> None:  # pragma: no cover
-        pass
+    def run(self, *args, **kwargs) -> None:
+        self.run_called = True
+        self.tools_at_run = dict(self.tools)
 
 
-def _load_registered_mcp_tools() -> tuple[_StubFastMCP, dict[str, object]]:
-    """Import main.py and server.py under a FastMCP stub and return registered tools."""
+def _run_entrypoint_as_main(script_path: pathlib.Path, source_override: str | None = None) -> _StubFastMCP:
+    """Execute a server entry point under __main__ semantics with a FastMCP stub
+    and return the FastMCP instance after mcp.run() is invoked."""
     mcp_pkg = types.ModuleType("mcp")
     mcp_server_pkg = types.ModuleType("mcp.server")
     mcp_fastmcp_mod = types.ModuleType("mcp.server.fastmcp")
@@ -94,25 +98,31 @@ def _load_registered_mcp_tools() -> tuple[_StubFastMCP, dict[str, object]]:
     sys.modules.pop("server", None)
 
     try:
-        main_spec = importlib.util.spec_from_file_location("main", str(MCP_DIR / "main.py"))
-        assert main_spec and main_spec.loader
-        main_mod = importlib.util.module_from_spec(main_spec)
-        sys.modules["main"] = main_mod
-        main_spec.loader.exec_module(main_mod)
-
-        server_spec = importlib.util.spec_from_file_location("server", str(MCP_DIR / "server.py"))
-        assert server_spec and server_spec.loader
-        server_mod = importlib.util.module_from_spec(server_spec)
-        sys.modules["server"] = server_mod
-        server_spec.loader.exec_module(server_mod)
-
-        return main_mod.mcp, dict(main_mod.mcp.tools)
+        if source_override is None:
+            ns = runpy.run_path(str(script_path), run_name="__main__")
+        else:
+            ns = {"__name__": "__main__", "__file__": str(script_path)}
+            exec(compile(source_override, str(script_path), "exec"), ns)
+        mcp_inst = ns["mcp"]
+        assert isinstance(mcp_inst, _StubFastMCP), f"{script_path.name} did not initialize FastMCP"
+        assert mcp_inst.run_called, f"{script_path.name} did not call mcp.run() under __main__"
+        return mcp_inst
     finally:
         for k, prev in saved_modules.items():
             if prev is None:
                 sys.modules.pop(k, None)
             else:
                 sys.modules[k] = prev
+
+
+def _load_registered_mcp_tools() -> tuple[_StubFastMCP, dict[str, object]]:
+    """Run both supported entry points (main.py and server.py) under __main__
+    semantics and return the union of all tools registered at mcp.run()."""
+    main_mcp = _run_entrypoint_as_main(MCP_DIR / "main.py")
+    server_mcp = _run_entrypoint_as_main(MCP_DIR / "server.py")
+    combined = dict(main_mcp.tools_at_run)
+    combined.update(server_mcp.tools_at_run)
+    return server_mcp, combined
 
 
 class TestMCPLockedChatPolicyGuard(unittest.TestCase):
@@ -159,13 +169,24 @@ class TestMCPLockedChatPolicyGuard(unittest.TestCase):
         mcp_inst, tools = _load_registered_mcp_tools()
         self._assert_registered_tools_match_policy(set(tools))
 
-        # Negative check: registering a tool dynamically via mcp.tool()(fn) must fail the guard.
+        # Negative check 1: registering a tool dynamically via mcp.tool()(fn) must fail the guard.
         def get_recent():
             return []
 
         mcp_inst.tool()(get_recent)
         with self.assertRaises(AssertionError):
             self._assert_registered_tools_match_policy(set(mcp_inst.tools))
+
+        # Negative check 2: registering a tool inside main.py's __main__ block before mcp.run()
+        # must also be captured and fail the guard.
+        mutated_main = (MCP_DIR / "main.py").read_text(encoding="utf-8").replace(
+            "    mcp.run(",
+            "    @mcp.tool()\n    def read_recent_startup(): return []\n    mcp.run(",
+        )
+        mutated_mcp = _run_entrypoint_as_main(MCP_DIR / "main.py", source_override=mutated_main)
+        self.assertIn("read_recent_startup", mutated_mcp.tools_at_run)
+        with self.assertRaises(AssertionError):
+            self._assert_registered_tools_match_policy(set(mutated_mcp.tools_at_run) | set(tools))
 
     def test_every_local_db_read_tool_enforces_locked_chat_policy_at_runtime(self) -> None:
         _, tools = _load_registered_mcp_tools()
@@ -426,6 +447,10 @@ class TestSyntheticJIDCollisionGuard(unittest.TestCase):
     GO_NEW_JID_RE = re.compile(
         r'types\.NewJID\(\s*"([^"]+)"\s*,\s*(?:"([^"]+)"|(types\.(?:DefaultUserServer|GroupServer|HiddenUserServer)))\s*\)'
     )
+    GO_STR_ASSIGN_RE = re.compile(r'\b([A-Za-z_]\w*)\s*(?::=|=)\s*"([^"]+)"')
+    GO_STR_CONCAT_JID_RE = re.compile(
+        r'\b([A-Za-z_]\w*)\s*\+\s*"([^"]*@(?:s\.whatsapp\.net|lid|g\.us))"'
+    )
     SHELL_EXPECTED_PHONE_RE = re.compile(r'SYNTHETIC_EXPECTED_PHONE="(\d+)"')
     VALID_SYNTHETIC_PN = re.compile(r"^155501\d{5}(?::(?:\d+|notanumber))?@s\.whatsapp\.net$")
     VALID_SYNTHETIC_GROUP = re.compile(r"^12036300000000\d{4}@g\.us$")
@@ -447,6 +472,10 @@ class TestSyntheticJIDCollisionGuard(unittest.TestCase):
                     srv = raw_srv or self.GO_SERVER_CONSTS.get(const_srv, "")
                     if srv in ("s.whatsapp.net", "g.us", "lid"):
                         jids.append(f"{user}@{srv}")
+            bindings = dict(self.GO_STR_ASSIGN_RE.findall(text))
+            for var_name, suffix in self.GO_STR_CONCAT_JID_RE.findall(text):
+                if var_name in bindings:
+                    jids.append(bindings[var_name] + suffix)
         if path.name == "verify":
             for phone in self.SHELL_EXPECTED_PHONE_RE.findall(text):
                 jids.append(f"{phone}@s.whatsapp.net")
@@ -500,13 +529,32 @@ class TestSyntheticJIDCollisionGuard(unittest.TestCase):
         self.assertGreater(checked, 0, "expected to validate at least one fixture JID")
         self.assertEqual(violations, [], "Synthetic JID guard violations:\n" + "\n".join(violations))
 
-        # Negative check: colliding a default group with structured Go fixture
+        # Negative check 1: colliding a default group with structured Go fixture
         # types.JID{User: "120363000000000001", Server: "g.us"} in bridge_fixes_test.go must fail.
         colliding = set(default_groups) | {"120363000000000001@g.us"}
         _, neg_violations = self._scan_fixture_jids(colliding)
         self.assertTrue(
             any("120363000000000001@g.us" in v and "bridge_fixes_test.go" in v for v in neg_violations),
             f"expected structured Go JID collision to be caught, got: {neg_violations!r}",
+        )
+
+        # Negative check 2: changing otherPhone in status_test.go (used via
+        # otherPhone + ":5@s.whatsapp.net") to a non-synthetic value must fail.
+        status_test = REPO_ROOT / "whatsapp-bridge" / "status_test.go"
+        orig_read_text = pathlib.Path.read_text
+        bad_phone = "0" * 11
+
+        def _mutated_read_text(p: pathlib.Path, *args, **kwargs):
+            content = orig_read_text(p, *args, **kwargs)
+            if p == status_test:
+                return content.replace("15550100202", bad_phone)
+            return content
+
+        with unittest.mock.patch.object(pathlib.Path, "read_text", _mutated_read_text):
+            _, concat_violations = self._scan_fixture_jids(default_groups)
+        self.assertTrue(
+            any(bad_phone in v and "@s.whatsapp.net" in v and "status_test.go" in v for v in concat_violations),
+            f"expected concatenated Go JID in status_test.go to be caught, got: {concat_violations!r}",
         )
 
 

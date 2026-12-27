@@ -354,10 +354,135 @@ func extractStructuredGoJIDs(file *ast.File) []string {
 	return jids
 }
 
+func extractConcatenatedGoJIDs(file *ast.File) []string {
+	// Collect simple string variable/constant bindings so expressions like
+	// otherPhone + ":12@s.whatsapp.net" resolve to complete JIDs.
+	strBindings := map[string]string{}
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			if len(node.Lhs) == len(node.Rhs) {
+				for i := range node.Lhs {
+					ident, okL := node.Lhs[i].(*ast.Ident)
+					lit, okR := node.Rhs[i].(*ast.BasicLit)
+					if okL && okR && lit.Kind == token.STRING {
+						if unq, err := strconv.Unquote(lit.Value); err == nil {
+							strBindings[ident.Name] = unq
+						}
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			if len(node.Names) == len(node.Values) {
+				for i := range node.Names {
+					lit, okR := node.Values[i].(*ast.BasicLit)
+					if okR && lit.Kind == token.STRING {
+						if unq, err := strconv.Unquote(lit.Value); err == nil {
+							strBindings[node.Names[i].Name] = unq
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	var evalStr func(expr ast.Expr) (string, bool)
+	evalStr = func(expr ast.Expr) (string, bool) {
+		switch e := expr.(type) {
+		case *ast.BasicLit:
+			if e.Kind == token.STRING {
+				if unq, err := strconv.Unquote(e.Value); err == nil {
+					return unq, true
+				}
+			}
+		case *ast.Ident:
+			v, ok := strBindings[e.Name]
+			return v, ok
+		case *ast.BinaryExpr:
+			if e.Op == token.ADD {
+				l, okL := evalStr(e.X)
+				r, okR := evalStr(e.Y)
+				if okL && okR {
+					return l + r, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	jidLiteralRe := regexp.MustCompile(`(?:\*\*\*)?[0-9A-Za-z._:-]+@(?:s\.whatsapp\.net|lid|g\.us)`)
+	var jids []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		bin, ok := n.(*ast.BinaryExpr)
+		if !ok || bin.Op != token.ADD {
+			return true
+		}
+		val, ok := evalStr(bin)
+		if !ok {
+			return true
+		}
+		jids = append(jids, jidLiteralRe.FindAllString(val, -1)...)
+		return true
+	})
+	return jids
+}
+
+func validateSyntheticJIDCandidates(name string, candidates []string, defaultGroupJIDs map[string]bool) []string {
+	validSyntheticPN := regexp.MustCompile(`^155501\d{5}(?::(?:\d+|notanumber))?@s\.whatsapp\.net$`)
+	validSyntheticGroup := regexp.MustCompile(`^12036300000000\d{4}@g\.us$`)
+	validSyntheticLID := regexp.MustCompile(`^(?:other|777000\d{6}|888000\d{6}|9\d{2}000\d{6}|9\d0000000\d{3}|99990000000\d{3}|1+|2+|9+)@lid$`)
+	deviceFragmentRe := regexp.MustCompile(`^:\d+@s\.whatsapp\.net$`)
+
+	var violations []string
+	for _, jid := range candidates {
+		if strings.HasPrefix(jid, "***") || deviceFragmentRe.MatchString(jid) {
+			continue
+		}
+		if defaultGroupJIDs[jid] {
+			violations = append(violations, fmt.Sprintf("%s contains JID %q that collides with DEFAULT_PADEL_MATCH_GROUPS", name, jid))
+		}
+		switch {
+		case strings.HasSuffix(jid, "@s.whatsapp.net"):
+			if !validSyntheticPN.MatchString(jid) {
+				violations = append(violations, fmt.Sprintf("%s contains non-synthetic PN JID %q (must match 155501<5 digits> on s.whatsapp.net)", name, jid))
+			}
+		case strings.HasSuffix(jid, "@g.us"):
+			if !validSyntheticGroup.MatchString(jid) {
+				violations = append(violations, fmt.Sprintf("%s contains non-synthetic group JID %q (must match 12036300000000<4 digits> on g.us)", name, jid))
+			}
+		case strings.HasSuffix(jid, "@lid"):
+			if !validSyntheticLID.MatchString(jid) {
+				violations = append(violations, fmt.Sprintf("%s contains non-synthetic LID JID %q (must use reserved synthetic LID pattern)", name, jid))
+			}
+		}
+	}
+	return violations
+}
+
+func TestSyntheticJIDGuardRejectsNonSyntheticConcatenation(t *testing.T) {
+	badPhone := strings.Repeat("0", 11)
+	src := fmt.Sprintf("package main\nfunc f() string {\n\totherPhone := %q\n\treturn otherPhone + \":12@s.whatsapp.net\"\n}", badPhone)
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "synthetic_concat_test.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse synthetic: %v", err)
+	}
+	concats := extractConcatenatedGoJIDs(file)
+	if len(concats) == 0 {
+		t.Fatal("expected extractConcatenatedGoJIDs to extract concatenated JID")
+	}
+	violations := validateSyntheticJIDCandidates("synthetic_concat_test.go", concats, map[string]bool{})
+	if len(violations) == 0 {
+		t.Fatalf("expected non-synthetic concatenated JID %v to be rejected", concats)
+	}
+}
+
 // TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs enforces that every JID
-// literal and structured Go JID (types.JID / types.NewJID) in
-// whatsapp-bridge/*_test.go belongs to the reserved synthetic test namespace
-// and never collides with production default JIDs in padel.py.
+// literal, structured Go JID (types.JID / types.NewJID), and concatenated JID
+// (phoneVar + ":12@s.whatsapp.net") in whatsapp-bridge/*_test.go belongs to
+// the reserved synthetic test namespace and never collides with production
+// default JIDs in padel.py.
 func TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs(t *testing.T) {
 	defaultGroupJIDs := map[string]bool{}
 	padelPath := filepath.Join("..", "whatsapp-mcp-server", "padel.py")
@@ -374,10 +499,6 @@ func TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs(t *testing.T) {
 	}
 
 	jidLiteralRe := regexp.MustCompile(`(?:\*\*\*)?[0-9A-Za-z._:-]+@(?:s\.whatsapp\.net|lid|g\.us)`)
-	validSyntheticPN := regexp.MustCompile(`^155501\d{5}(?::(?:\d+|notanumber))?@s\.whatsapp\.net$`)
-	validSyntheticGroup := regexp.MustCompile(`^12036300000000\d{4}@g\.us$`)
-	validSyntheticLID := regexp.MustCompile(`^(?:other|777000\d{6}|888000\d{6}|9\d{2}000\d{6}|9\d0000000\d{3}|99990000000\d{3}|1+|2+|9+)@lid$`)
-	deviceFragmentRe := regexp.MustCompile(`^:\d+@s\.whatsapp\.net$`)
 
 	fset := token.NewFileSet()
 	entries, err := os.ReadDir(".")
@@ -386,6 +507,7 @@ func TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs(t *testing.T) {
 	}
 	checked := 0
 	structuredChecked := 0
+	concatChecked := 0
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, "_test.go") {
@@ -402,34 +524,19 @@ func TestSyntheticJIDsDoNotCollideWithRealOrDefaultJIDs(t *testing.T) {
 
 		candidates := jidLiteralRe.FindAllString(string(raw), -1)
 		structured := extractStructuredGoJIDs(file)
+		concats := extractConcatenatedGoJIDs(file)
 		structuredChecked += len(structured)
+		concatChecked += len(concats)
 		candidates = append(candidates, structured...)
+		candidates = append(candidates, concats...)
+		checked += len(candidates)
 
-		for _, jid := range candidates {
-			if strings.HasPrefix(jid, "***") || deviceFragmentRe.MatchString(jid) {
-				continue
-			}
-			checked++
-			if defaultGroupJIDs[jid] {
-				t.Errorf("%s contains JID %q that collides with DEFAULT_PADEL_MATCH_GROUPS", name, jid)
-			}
-			switch {
-			case strings.HasSuffix(jid, "@s.whatsapp.net"):
-				if !validSyntheticPN.MatchString(jid) {
-					t.Errorf("%s contains non-synthetic PN JID %q (must match 155501<5 digits> on s.whatsapp.net)", name, jid)
-				}
-			case strings.HasSuffix(jid, "@g.us"):
-				if !validSyntheticGroup.MatchString(jid) {
-					t.Errorf("%s contains non-synthetic group JID %q (must match 12036300000000<4 digits> on g.us)", name, jid)
-				}
-			case strings.HasSuffix(jid, "@lid"):
-				if !validSyntheticLID.MatchString(jid) {
-					t.Errorf("%s contains non-synthetic LID JID %q (must use reserved synthetic LID pattern)", name, jid)
-				}
-			}
+		for _, v := range validateSyntheticJIDCandidates(name, candidates, defaultGroupJIDs) {
+			t.Error(v)
 		}
 	}
-	if checked == 0 || structuredChecked == 0 {
-		t.Fatalf("expected both string and structured JIDs checked, got total=%d structured=%d", checked, structuredChecked)
+	if checked == 0 || structuredChecked == 0 || concatChecked == 0 {
+		t.Fatalf("expected literal, structured, and concatenated JIDs checked, got total=%d structured=%d concat=%d",
+			checked, structuredChecked, concatChecked)
 	}
 }

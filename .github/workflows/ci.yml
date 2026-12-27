@@ -119,7 +119,9 @@ jobs:
           test "${#scripts[@]}" -gt 0
           printf 'Checking shell scripts:\n'
           printf '  %s\n' "${scripts[@]}"
-          bash -n "${scripts[@]}"
+          for s in "${scripts[@]}"; do
+            bash -n "$s"
+          done
           shellcheck -S warning "${scripts[@]}"
 
       - name: Makefile quoting and dry-run check

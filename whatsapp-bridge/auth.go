@@ -122,20 +122,45 @@ func maskJID(s string) string {
 }
 
 var (
-	rawJIDLogPattern   = regexp.MustCompile(`[0-9A-Za-z._:+-]+@(?:s\.whatsapp\.net|lid|g\.us)`)
-	rawPhoneLogPattern = regexp.MustCompile(`\d+`)
+	rawJIDLogPattern            = regexp.MustCompile(`[0-9A-Za-z._:+-]+@(?:s\.whatsapp\.net|lid|g\.us)`)
+	rawFormattedPhoneLogPattern = regexp.MustCompile(`\+?(?:\(\d{1,4}\)|\d{1,4})(?:[\s()-]+\d{1,5}){2,5}`)
+	isoDateLogPattern           = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:\s+\d{1,2})?$`)
+	rawPhoneLogPattern          = regexp.MustCompile(`\d+`)
 )
 
-// redactLogText masks any raw WhatsApp JIDs (@s.whatsapp.net, @lid, @g.us) and
-// any contiguous 7-18 digit phone/ID runs (even when adjacent to underscores
-// or letters, such as in filenames) while leaving already-masked JIDs
-// (***123@...) intact.
+func digitsOnly(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+// redactLogText masks any raw WhatsApp JIDs (@s.whatsapp.net, @lid, @g.us),
+// formatted phone numbers with separators (+, spaces, hyphens, parentheses),
+// and any contiguous 7-18 digit phone/ID runs (even when adjacent to
+// underscores or letters, such as in filenames) while preserving ISO dates and
+// already-masked JIDs (***123@...).
 func redactLogText(s string) string {
 	if s == "" {
 		return ""
 	}
 	out := rawJIDLogPattern.ReplaceAllStringFunc(s, func(match string) string {
 		return maskJID(match)
+	})
+	out = rawFormattedPhoneLogPattern.ReplaceAllStringFunc(out, func(match string) string {
+		trimmed := strings.TrimSpace(match)
+		if isoDateLogPattern.MatchString(trimmed) {
+			return match
+		}
+		digits := digitsOnly(trimmed)
+		if len(digits) >= 7 && len(digits) <= 15 {
+			return maskJID(digits)
+		}
+		return match
 	})
 	out = rawPhoneLogPattern.ReplaceAllStringFunc(out, func(match string) string {
 		if len(match) >= 7 && len(match) <= 18 {

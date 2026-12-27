@@ -133,30 +133,45 @@ func TestLoggedErrorsRedactRawJIDsAndPhoneDigits(t *testing.T) {
 	)
 	forbidden := []string{pnDigits, lidDigits, groupDigits}
 
-	// 1. Direct helper checks for @s.whatsapp.net, @lid, @g.us, and phone digits
+	// 1. Direct helper checks for @s.whatsapp.net, @lid, @g.us, formatted phone
+	//    numbers with separators (e.g. +1 555-010-0101), and phone digits
 	//    adjacent to underscores or letters (e.g. filenames).
-	sampleErr := fmt.Errorf("failed for %s, %s, %s, contact_%s.txt, user%sabc and path /tmp/%s/doc.pdf",
-		pnJID, lidJID, groupJID, pnDigits, pnDigits, pnJID)
+	formattedPhone := "+1 555-010-0101"
+	formattedPhoneDigits := "15550100101"
+	parenPhone := "+1 (555) 010-9101"
+	sampleErr := fmt.Errorf("failed for %s, %s, %s, %s, %s, contact_%s.txt, user%sabc and path /tmp/%s/doc.pdf at 2026-12-27 16:27:05 on 127.0.0.1:8080",
+		pnJID, lidJID, groupJID, formattedPhone, parenPhone, pnDigits, pnDigits, pnJID)
 	redacted := redactErr(sampleErr)
-	assertNoRawJIDOrPhoneInLogs(t, "redactErr", []string{redacted}, forbidden)
+	assertNoRawJIDOrPhoneInLogs(t, "redactErr", []string{redacted}, append(forbidden, formattedPhoneDigits))
+	if strings.Contains(digitsOnly(redacted), formattedPhoneDigits) || strings.Contains(digitsOnly(redacted), pnDigits) {
+		t.Fatalf("redactErr allowed recovering complete phone digits after stripping separators: %q", redacted)
+	}
 	if !strings.Contains(redacted, "***101@s.whatsapp.net") ||
 		!strings.Contains(redacted, "***911@lid") ||
 		!strings.Contains(redacted, "***102@g.us") ||
-		!strings.Contains(redacted, "contact_***101.txt") {
-		t.Fatalf("redactErr did not preserve expected masked forms: %q", redacted)
+		!strings.Contains(redacted, "contact_***101.txt") ||
+		!strings.Contains(redacted, "2026-12-27 16:27:05") ||
+		!strings.Contains(redacted, "127.0.0.1:8080") {
+		t.Fatalf("redactErr did not preserve expected masked/non-PII forms: %q", redacted)
 	}
 
-	// 2. Production redactingLogger boundary (including Sub loggers used by whatsmeow).
+	// 2. Production redactingLogger boundary (including Sub loggers used by whatsmeow)
+	//    with both raw JIDs and formatted phone identities in errors.
 	rawSink := &recordingLogger{}
 	prodLogger := newRedactingLogger(rawSink)
 	subLogger := prodLogger.Sub("Group")
 	subLogger.Warnf("Failed to store LID mappings for members of %s: contact_%s.txt", groupJID, pnDigits)
-	prodLogger.Errorf("Dependency error for %s and %s", pnJID, lidJID)
+	prodLogger.Errorf("failed to create store directory: mkdir /store/%s: permission denied (%s, %s)", formattedPhone, pnJID, lidJID)
 	assertMarkersPresent(t, rawSink.lines, []string{
 		"Failed to store LID mappings for members of",
-		"Dependency error for",
+		"failed to create store directory:",
 	})
-	assertNoRawJIDOrPhoneInLogs(t, "redactingLogger", rawSink.lines, forbidden)
+	assertNoRawJIDOrPhoneInLogs(t, "redactingLogger", rawSink.lines, append(forbidden, formattedPhoneDigits))
+	for _, line := range rawSink.lines {
+		if strings.Contains(digitsOnly(line), formattedPhoneDigits) || strings.Contains(digitsOnly(line), pnDigits) {
+			t.Fatalf("redactingLogger leaked formatted phone digits in line: %q", line)
+		}
+	}
 
 	// 3. Behavioral error-path checks across bridge components (using unredacted sink
 	//    to prove call sites themselves also redact before passing to logger/stdout).
