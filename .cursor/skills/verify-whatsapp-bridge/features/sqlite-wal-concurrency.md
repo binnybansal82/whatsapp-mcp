@@ -17,7 +17,7 @@ The bridge initializes `messages.db` in WAL mode with a 15 s busy timeout and fo
 Preconditions: Isolated offline bridge on `127.0.0.1:<port>` with freshly initialized `$WHATSAPP_STORE_DIR/messages.db`.
 
 - **WAL pragmas**: Separate SQLite connection queries `PRAGMA journal_mode` and `PRAGMA table_info(chats)` -> `wal`, `locked` column present, `whatsapp.db` absent.
-- **Held-write-transaction overlap**: Open `BEGIN IMMEDIATE` + `INSERT` (`wal-held-1`, uncommitted); while held open, run `whatsapp.list_chats()`, `whatsapp.list_messages()` (confirms uncommitted row not visible), `POST /api/backfill-vcard`, and `POST /api/download` -> all succeed; `COMMIT`, then confirm `wal-held-1` via a fresh SQLite connection and `whatsapp.list_messages()`.
+- **Held-write-transaction overlap**: Open `BEGIN IMMEDIATE` + `INSERT` (`wal-held-1`, uncommitted); while held open, run `whatsapp.list_chats()`, `whatsapp.list_messages()` (confirms uncommitted row not visible), `padel.find_padel_matches()`, `padel.discover_padel_groups()` (confirms unlocked controls returned without errors), `POST /api/backfill-vcard`, and `POST /api/download` -> all succeed; `COMMIT`, then confirm `wal-held-1` via a fresh SQLite connection and `whatsapp.list_messages()`.
 - **Go WAL & busy retry**: `go test -count=1 -race` over `TestNewMessageStoreEnablesWALAndBusyTimeout`, `TestConcurrentReadTransactionDoesNotBlockWrites`, `TestRetrySQLiteBusy` (all 3 subtests), `TestStoreMessageRetriesRealSQLiteBusy`, `TestSQLiteBusyRetryOnRemainingWrites` (4 subtests: `UpdateChatName`, `SetChatLocked`, `StoreMediaInfo`, `MigrateLidJID`), and `TestOpenWhatsAppSessionStoreEnablesWALAndBusyTimeout`.
 
 ## Gotchas

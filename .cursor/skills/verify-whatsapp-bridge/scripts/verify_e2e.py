@@ -524,11 +524,31 @@ class BridgeVerificationTests(unittest.TestCase):
                 chats_during_write = self.wa.list_chats(limit=20)
                 bob_msgs_during_write = self.wa.list_messages(chat_jid=self.seed["bob_jid"], include_context=False)
                 uncommitted_query = self.wa.list_messages(query="wal-held-content", include_context=False)
+                padel_matches_during_write = padel_mod.find_padel_matches(
+                    self.seed["tomorrow_iso"], self.seed["tomorrow_iso"]
+                )
+                padel_groups_during_write = padel_mod.discover_padel_groups(lookback_days=7)
             self.assertNotIn("Database error", wal_stdout.getvalue(), f"MCP swallowed sqlite3.Error: {wal_stdout.getvalue()!r}")
             self.assertGreaterEqual(len(chats_during_write), 3)
             self.assertIn("Hello from Bob", bob_msgs_during_write)
             self.assertNotIn("wal-held-content", bob_msgs_during_write)
             self.assertNotIn("wal-held-content", uncommitted_query)
+            self.assertIsInstance(padel_matches_during_write, list)
+            self.assertFalse(
+                any(isinstance(m, dict) and "error" in m for m in padel_matches_during_write),
+                padel_matches_during_write,
+            )
+            self.assertIn("UNLOCKED SYNTH CLUB", {m.get("venue") for m in padel_matches_during_write})
+            self.assertIsInstance(padel_groups_during_write, dict)
+            self.assertNotIn("error", padel_groups_during_write, padel_groups_during_write)
+            self.assertIn(
+                self.seed["unlocked_padel_group"],
+                {g["jid"] for g in padel_groups_during_write["known_groups"]},
+            )
+            self.assertIn(
+                self.seed["unlocked_padel_discover_group"],
+                {g["jid"] for g in padel_groups_during_write["new_groups"]},
+            )
             self._assert_stored_vcard()
             self._assert_cached_download()
             writer.execute("COMMIT")

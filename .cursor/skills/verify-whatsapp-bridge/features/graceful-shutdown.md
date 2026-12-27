@@ -1,10 +1,10 @@
 # Graceful shutdown and signal handling
 
-Receiving `SIGINT` or `SIGTERM` shuts down the bridge in a coordinated order within a 5 s drain budget (`defaultShutdownTimeout`), stopping new HTTP accepts, draining in-flight requests, cancelling background tasks and pairing QR loops, disconnecting the WhatsApp client, and closing `messages.db` and `whatsapp.db` cleanly.
+Receiving `SIGINT` or `SIGTERM` shuts down the bridge in a coordinated order using a 5 s **per-phase** timeout (`defaultShutdownTimeout`), stopping new HTTP accepts, draining in-flight requests, cancelling background tasks and pairing QR loops, disconnecting the WhatsApp client, and closing `messages.db` and `whatsapp.db` only once both HTTP handlers and background tasks have exited cleanly.
 
 ## Sub-features
 
-- `shutdown-signal-order`: `signal.NotifyContext` on `SIGINT`/`SIGTERM` triggers `shutdownBridge`, which cancels background tasks, drains HTTP listeners up to 5 s (cancelling handler base contexts and force-closing on timeout), waits for background tasks, disconnects WhatsApp, and closes SQLite stores last.
+- `shutdown-signal-order`: `signal.NotifyContext` on `SIGINT`/`SIGTERM` triggers `shutdownBridge`, which cancels background tasks, drains HTTP listeners up to `defaultShutdownTimeout` (5 s per phase; cancelling handler base contexts, force-closing lingering sockets, and waiting up to another 5 s per phase on timeout), waits for background tasks, disconnects WhatsApp, and closes SQLite stores conditionally only when both `httpDrained && bgDone` are true.
 - `shutdown-connection-lifetime`: `connectionLifetime` cancels `ConnectContext` immediately if signalled during startup/pairing, while surviving HTTP drain after `DetachFromStartup()` so in-flight sends can finish cleanly.
 - `shutdown-handler-cancellation`: Accepted `/api/send` requests use the bridge-owned `shutdownCtx` rather than caller `r.Context()` (so caller disconnects do not abort recording), while forced shutdown after the drain timeout cancels slow `/api/send`, `/api/download`, and `/api/refetch-caption` handlers promptly.
 - `shutdown-pairing-and-history`: `consumePairingQRContext` removes `last-qr.txt` immediately on cancel, and `requestHistorySync` / `handleHistorySyncContext` exit promptly between conversations on shutdown.
@@ -22,4 +22,5 @@ Preconditions: Isolated offline bridge binary launched on an ephemeral loopback 
 
 ## Gotchas
 
-- `defaultShutdownTimeout` in `whatsapp-bridge/shutdown.go` is `5s`; external wrappers (`scripts/verify` cleanup) should wait slightly longer (e.g., 7 s) before escalating `SIGTERM` to `SIGKILL` to avoid a boundary race.
+- `defaultShutdownTimeout` in `whatsapp-bridge/shutdown.go` is `5s` **per phase** (`server.Shutdown`, `waitHandlers`, `bg.CancelAndWait`, and post-disconnect unwind), not a single 5 s total process budget; `messages.db` and `whatsapp.db` are closed only when both `httpDrained && bgDone` succeed, and an in-flight `recordSentMessage` SQLite write can wait up to `sqliteBusyTimeoutMS` (15 s).
+- The 7 s `SIGKILL` escalation in `scripts/verify` and `test_07_graceful_shutdown` applies **only** to the verifier's idle synthetic offline instance and is not a production shutdown deadline for external supervisors.
