@@ -68,7 +68,7 @@ cleanup() {
   fi
   rm -rf "$SCRATCH"
   if [ "$rc" -eq 0 ]; then
-    for req in revision.txt bridge.log status.json db-pragmas.txt e2e-unittest.txt go-wal-test.txt go-wal-test.json; do
+    for req in revision.txt bridge.log shutdown.log status.json db-pragmas.txt e2e-unittest.txt go-wal-test.txt go-wal-test.json; do
       [ -s "$EVIDENCE_DIR/$req" ] || { echo "ERROR: required evidence file missing or empty: $EVIDENCE_DIR/$req" >&2; rc=1; }
     done
   fi

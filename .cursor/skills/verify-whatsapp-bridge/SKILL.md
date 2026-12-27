@@ -47,6 +47,7 @@ Artifacts are written to a fresh per-run subdirectory under `.verify-evidence/<r
 
 - `revision.txt`: git HEAD SHA, build commit, and run ID.
 - `bridge.log`: stdout/stderr of the isolated `whatsapp-bridge` process.
+- `shutdown.log`: stdout/stderr of the dedicated graceful-shutdown `whatsapp-bridge` process.
 - `status.json`: captured `GET /api/status` JSON body.
 - `db-pragmas.txt`: `journal_mode`, table schema, and `messages.db` path.
 - `e2e-unittest.txt`: native Python `unittest` text report.

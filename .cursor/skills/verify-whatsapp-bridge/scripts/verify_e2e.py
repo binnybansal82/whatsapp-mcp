@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
 import io
 import json
 import os
@@ -523,7 +524,7 @@ class BridgeVerificationTests(unittest.TestCase):
                 chats_during_write = self.wa.list_chats(limit=20)
                 bob_msgs_during_write = self.wa.list_messages(chat_jid=self.seed["bob_jid"], include_context=False)
                 uncommitted_query = self.wa.list_messages(query="wal-held-content", include_context=False)
-            self.assertNotIn("Database error:", wal_stdout.getvalue(), f"MCP swallowed sqlite3.Error: {wal_stdout.getvalue()!r}")
+            self.assertNotIn("Database error", wal_stdout.getvalue(), f"MCP swallowed sqlite3.Error: {wal_stdout.getvalue()!r}")
             self.assertGreaterEqual(len(chats_during_write), 3)
             self.assertIn("Hello from Bob", bob_msgs_during_write)
             self.assertNotIn("wal-held-content", bob_msgs_during_write)
@@ -693,12 +694,17 @@ class BridgeVerificationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.wa.get_message_context("msg-lock1", before=1, after=1)
 
+            unlocked_sender_name = self.wa.get_sender_name(self.seed["alice_jid"])
+            locked_sender_name = self.wa.get_sender_name(locked_jid)
             padel_matches = padel_mod.find_padel_matches(
                 self.seed["tomorrow_iso"], self.seed["tomorrow_iso"]
             )
             padel_groups = padel_mod.discover_padel_groups(lookback_days=7)
 
-        self.assertNotIn("Database error:", stdout_buf.getvalue(), f"MCP swallowed sqlite3.Error: {stdout_buf.getvalue()!r}")
+        self.assertNotIn("Database error", stdout_buf.getvalue(), f"MCP swallowed sqlite3.Error: {stdout_buf.getvalue()!r}")
+        self.assertEqual(unlocked_sender_name, "Alice Synthetic")
+        self.assertEqual(locked_sender_name, locked_jid)
+        self.assertNotIn("Locked Vault Contact", locked_sender_name)
         for present, absent, observed in [
             (self.seed["alice_jid"], locked_jid, listed_jids),
             (self.seed["unlocked_sentinel"], sentinel, broad_msgs),
@@ -893,11 +899,16 @@ class BridgeVerificationTests(unittest.TestCase):
                 self.assertNotIn(alias_lid, searched)
                 self.assertEqual({c.jid for c in self.wa.get_contact_chats(ctrl_pn)}, {ctrl_pn})
                 self.assertEqual(self.wa.get_contact_chats(alias_pn), [])
+                self.assertEqual(self.wa.get_sender_name(ctrl_pn), "Alias Unlocked Control")
+                alias_sender_name = self.wa.get_sender_name(alias_pn)
+                self.assertEqual(alias_sender_name, alias_pn)
+                self.assertNotIn("Alias PN Row Unlocked", alias_sender_name)
+                self.assertNotIn("Alias LID Row Locked", alias_sender_name)
                 ctx_alias = {c["jid"] for c in self.wa.get_chats_with_context(limit=20)}
                 self.assertIn(ctrl_pn, ctx_alias)
                 self.assertNotIn(alias_pn, ctx_alias)
                 self.assertNotIn(alias_lid, ctx_alias)
-            self.assertNotIn("Database error:", alias_stdout.getvalue(), alias_stdout.getvalue())
+            self.assertNotIn("Database error", alias_stdout.getvalue(), alias_stdout.getvalue())
         finally:
             self.wa.MESSAGES_DB_PATH = orig_db
 
@@ -1128,7 +1139,7 @@ class BridgeVerificationTests(unittest.TestCase):
     def test_07_graceful_shutdown(self) -> None:
         sd_dir = pathlib.Path(self.env["scratch"]) / "shutdown-store"
         sd_dir.mkdir(parents=True, exist_ok=True)
-        sd_log = pathlib.Path(self.env["scratch"]) / "shutdown.log"
+        sd_log = pathlib.Path(self.env["evidence"]) / "shutdown.log"
         sd_env = {
             "PATH": os.environ.get("PATH", ""),
             "HOME": os.environ["HOME"],
@@ -1164,8 +1175,15 @@ class BridgeVerificationTests(unittest.TestCase):
                 proc.kill()
                 proc.wait(timeout=5)
 
-        with self.assertRaises(OSError):
+        with self.assertRaises((ConnectionRefusedError, urllib.error.URLError)) as refused_cm:
             _http_request("GET", f"{sd_url}/api/status", timeout=2.0)
+        exc = refused_cm.exception
+        if isinstance(exc, urllib.error.URLError):
+            reason = exc.reason
+            self.assertTrue(
+                isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) == errno.ECONNREFUSED,
+                f"expected ECONNREFUSED after shutdown, got URLError(reason={reason!r})",
+            )
 
         sd_db = sd_dir / "messages.db"
         self.assertTrue(sd_db.is_file(), "shutdown bridge must initialize messages.db")
