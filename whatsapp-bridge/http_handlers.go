@@ -157,6 +157,13 @@ func (cw *captionWaiters) notify(chatJID, id, caption string) {
 }
 
 func newSendHandler(sc sendClient, messageStore *MessageStore, cfg bridgeConfig) http.HandlerFunc {
+	return newSendHandlerWithContext(context.Background(), sc, messageStore, cfg)
+}
+
+func newSendHandlerWithContext(shutdownCtx context.Context, sc sendClient, messageStore *MessageStore, cfg bridgeConfig) http.HandlerFunc {
+	if shutdownCtx == nil {
+		shutdownCtx = context.Background()
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
@@ -207,8 +214,10 @@ func newSendHandler(sc sendClient, messageStore *MessageStore, cfg bridgeConfig)
 
 		fmt.Printf("Send request to=%s text_len=%d media=%v\n", maskJID(req.Recipient), len(req.Message), req.MediaPath != "")
 
-		// Send the message and persist it to messages.db on success
-		success, message := sendWhatsAppMessageWithClient(r.Context(), sc, messageStore, cfg, req.Recipient, req.Message, req.MediaPath)
+		// Send the message using the bridge-owned shutdown context so an ordinary
+		// HTTP caller disconnect does not cancel an accepted send or skip
+		// recordSentMessage, while forced shutdown after drain timeout still cancels it.
+		success, message := sendWhatsAppMessageWithClient(shutdownCtx, sc, messageStore, cfg, req.Recipient, req.Message, req.MediaPath)
 		fmt.Printf("Send result to=%s success=%v\n", maskJID(req.Recipient), success)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -249,7 +258,7 @@ func newDownloadHandler(client downloadClient, messageStore *MessageStore, cfg b
 			return
 		}
 
-		success, mediaType, filename, path, err := downloadMediaWithClient(client, messageStore, req.MessageID, req.ChatJID)
+		success, mediaType, filename, path, err := downloadMediaWithClient(r.Context(), client, messageStore, req.MessageID, req.ChatJID)
 		w.Header().Set("Content-Type", "application/json")
 
 		if errors.Is(err, errChatLocked) {
@@ -491,10 +500,14 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 
 // newRESTMux builds the HTTP handler mux for the bridge REST API.
 func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, captions *captionWaiters) *http.ServeMux {
+	return newRESTMuxWithContext(context.Background(), client, messageStore, cfg, captions)
+}
+
+func newRESTMuxWithContext(shutdownCtx context.Context, client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, captions *captionWaiters) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Handler for sending messages
-	mux.HandleFunc("/api/send", newSendHandler(whatsmeowSendClient{client: client}, messageStore, cfg))
+	mux.HandleFunc("/api/send", newSendHandlerWithContext(shutdownCtx, whatsmeowSendClient{client: client}, messageStore, cfg))
 
 	// Handler for downloading media
 	mux.HandleFunc("/api/download", newDownloadHandler(whatsmeowDownloadClient{client: client}, messageStore, cfg))
@@ -537,13 +550,15 @@ func startManagedRESTServer(client *whatsmeow.Client, messageStore *MessageStore
 			fmt.Println("auth: BRIDGE_TOKEN is empty; protected endpoints will fail closed with 401")
 		}
 	}
-	mux := newRESTMux(client, messageStore, cfg, captions)
+	shutdownCtx, cancelReqs := context.WithCancel(context.Background())
+	mux := newRESTMuxWithContext(shutdownCtx, client, messageStore, cfg, captions)
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", cfg.Port)
 	ln, err := net.Listen("tcp", serverAddr)
 	if err != nil {
+		cancelReqs()
 		return nil, err
 	}
-	managed := newManagedHTTPServer(mux)
+	managed := newManagedHTTPServerWithContext(shutdownCtx, cancelReqs, mux)
 	managed.ln = ln
 	fmt.Printf("REST API server listening on http://%s\n", ln.Addr().String())
 

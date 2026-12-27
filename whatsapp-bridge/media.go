@@ -103,10 +103,13 @@ func (c whatsmeowDownloadClient) Download(ctx context.Context, msg whatsmeow.Dow
 
 // Function to download media from a message
 func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
-	return downloadMediaWithClient(whatsmeowDownloadClient{client: client}, messageStore, messageID, chatJID)
+	return downloadMediaWithClient(context.Background(), whatsmeowDownloadClient{client: client}, messageStore, messageID, chatJID)
 }
 
-func downloadMediaWithClient(client downloadClient, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+func downloadMediaWithClient(ctx context.Context, client downloadClient, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	locked, err := isChatLocked(client, messageStore, chatJID)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to check chat lock status: %w", err)
@@ -215,7 +218,7 @@ func downloadMediaWithClient(client downloadClient, messageStore *MessageStore, 
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(context.Background(), downloader)
+	mediaData, err := client.Download(ctx, downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}

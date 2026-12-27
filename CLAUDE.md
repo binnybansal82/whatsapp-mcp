@@ -52,4 +52,4 @@ For any DEFERRED chats detected, automatically create a Google Calendar reminder
 Show results grouped by category (AWAITING REPLY vs DEFERRED), sorted by most recent, with conversation context from the messages included in each chat.
 
 ## Locked chats
-Locked chats (`chats.locked = 1`) are excluded in bridge endpoints and agent-facing MCP reads, enforced by `whatsapp-bridge/privacy_test.go` and `.cursor/skills/verify-whatsapp-bridge/scripts/verify`.
+Locked chats (`chats.locked = 1`) are excluded from broad MCP reads (`list_chats`, `get_chats_with_context`, `list_messages` without `chat_jid`, `search_contacts`, `get_contact_chats`, `get_chat`, `get_direct_chat_by_contact`, `get_last_interaction`, `get_message_context`, and padel tools) and from bridge endpoints `/api/download`, `/api/refetch-caption`, and `/api/backfill-vcard`, enforced by `whatsapp-bridge/privacy_test.go` and `.cursor/skills/verify-whatsapp-bridge/scripts/verify`. Explicit single-chat `list_messages(chat_jid=...)` and outbound `/api/send` intentionally allow locked chats — keep locked chats excluded from general agent queries unless the user explicitly targets a chat.

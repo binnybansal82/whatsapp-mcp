@@ -25,21 +25,82 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// managedHTTPServer wraps an *http.Server with a cancellable request base
-// context and an in-flight handler WaitGroup so shutdown can drain gracefully
-// first, then cancel lingering handlers and wait for them to unwind before
-// disconnecting or closing storage.
+// connectionLifetime manages the WhatsApp socket context so SIGINT/SIGTERM
+// cancels connection attempts during startup/pairing, but once detached for
+// steady-state operation the established socket stays alive through HTTP drain
+// and is cancelled only at the explicit disconnect step.
+type connectionLifetime struct {
+	ctx         context.Context
+	cancel      context.CancelFunc
+	stopForward func() bool
+}
+
+func newConnectionLifetime(startupCtx context.Context) *connectionLifetime {
+	ctx, cancel := context.WithCancel(context.Background())
+	var stopForward func() bool
+	if startupCtx != nil {
+		stopForward = context.AfterFunc(startupCtx, cancel)
+	}
+	return &connectionLifetime{
+		ctx:         ctx,
+		cancel:      cancel,
+		stopForward: stopForward,
+	}
+}
+
+func (l *connectionLifetime) Context() context.Context {
+	if l == nil {
+		return context.Background()
+	}
+	return l.ctx
+}
+
+// DetachFromStartup stops forwarding startupCtx cancellation to the connection
+// context. Returns false if startupCtx had already fired before detachment.
+func (l *connectionLifetime) DetachFromStartup() bool {
+	if l == nil {
+		return false
+	}
+	if l.stopForward != nil && !l.stopForward() {
+		return false
+	}
+	return l.ctx.Err() == nil
+}
+
+func (l *connectionLifetime) Cancel() {
+	if l == nil {
+		return
+	}
+	if l.stopForward != nil {
+		l.stopForward()
+	}
+	l.cancel()
+}
+
+// managedHTTPServer wraps an *http.Server with a cancellable shutdown/request
+// base context and an in-flight handler WaitGroup so shutdown can drain
+// gracefully first, then cancel lingering handlers and wait for them to unwind
+// before disconnecting or closing storage.
 type managedHTTPServer struct {
-	server     *http.Server
-	ln         net.Listener
-	cancelReqs context.CancelFunc
-	wg         sync.WaitGroup
+	server      *http.Server
+	ln          net.Listener
+	shutdownCtx context.Context
+	cancelReqs  context.CancelFunc
+	wg          sync.WaitGroup
 }
 
 func newManagedHTTPServer(handler http.Handler) *managedHTTPServer {
 	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	return newManagedHTTPServerWithContext(reqCtx, cancelReqs, handler)
+}
+
+func newManagedHTTPServerWithContext(reqCtx context.Context, cancelReqs context.CancelFunc, handler http.Handler) *managedHTTPServer {
+	if reqCtx == nil {
+		reqCtx, cancelReqs = context.WithCancel(context.Background())
+	}
 	m := &managedHTTPServer{
-		cancelReqs: cancelReqs,
+		shutdownCtx: reqCtx,
+		cancelReqs:  cancelReqs,
 	}
 	tracked := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.wg.Add(1)
@@ -185,18 +246,23 @@ func shutdownBridge(
 		err := srv.server.Shutdown(httpCtx)
 		cancel()
 		if err != nil {
-			// Graceful drain expired: cancel active handlers' request context,
-			// force-close lingering sockets, and wait for handlers to unwind.
+			// Graceful drain expired: cancel active handlers' request/shutdown
+			// context, force-close lingering sockets, and wait for handlers to unwind.
 			if srv.cancelReqs != nil {
 				srv.cancelReqs()
 			}
 			_ = srv.server.Close()
 			httpDrained = srv.waitHandlers(timeout)
 		} else {
+			// Wait for any already-accepted handler whose caller disconnected
+			// before cancelling the server's shutdown context.
+			httpDrained = srv.waitHandlers(timeout)
 			if srv.cancelReqs != nil {
 				srv.cancelReqs()
 			}
-			httpDrained = srv.waitHandlers(timeout)
+			if !httpDrained {
+				httpDrained = srv.waitHandlers(timeout)
+			}
 		}
 	}
 

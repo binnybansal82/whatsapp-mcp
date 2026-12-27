@@ -39,11 +39,17 @@ func main() {
 			logger.Errorf("Failed to initialize message store: %v", err)
 			os.Exit(1)
 		}
-		defer messageStore.Close()
+		closeMessageStoreOnExit := true
+		defer func() {
+			if closeMessageStoreOnExit {
+				_ = messageStore.Close()
+			}
+		}()
 
 		srv, err := startManagedRESTServer(nil, messageStore, cfg, captions)
 		if err != nil {
 			logger.Errorf("Failed to start REST API server: %v", err)
+			_ = messageStore.Close()
 			os.Exit(1)
 		}
 
@@ -51,6 +57,7 @@ func main() {
 		<-rootCtx.Done()
 		stopSignals()
 		if !shutdownBridge(srv, bg, nil, func() { _ = messageStore.Close() }, defaultShutdownTimeout) {
+			closeMessageStoreOnExit = false
 			logger.Warnf("Shutdown timed out waiting for active work")
 		}
 		return
@@ -70,7 +77,12 @@ func main() {
 			_ = container.Close()
 		})
 	}
-	defer closeContainer()
+	closeContainerOnExit := true
+	defer func() {
+		if closeContainerOnExit {
+			closeContainer()
+		}
+	}()
 
 	// Get device store - This contains session information
 	deviceStore, err := container.GetFirstDevice(rootCtx)
@@ -99,7 +111,12 @@ func main() {
 		logger.Errorf("Failed to initialize message store: %v", err)
 		return
 	}
-	defer messageStore.Close()
+	closeMessageStoreOnExit := true
+	defer func() {
+		if closeMessageStoreOnExit {
+			_ = messageStore.Close()
+		}
+	}()
 
 	// Setup event handling for messages and history sync
 	handlerID := client.AddEventHandler(func(evt interface{}) {
@@ -174,13 +191,24 @@ func main() {
 		}
 	})
 
+	connLife := newConnectionLifetime(rootCtx)
+	defer connLife.Cancel()
+
 	disconnectClient := func() {
 		client.RemoveEventHandler(handlerID)
+		connLife.Cancel()
 		client.Disconnect()
 	}
 	closeStores := func() {
 		_ = messageStore.Close()
 		closeContainer()
+	}
+	runShutdown := func(s *managedHTTPServer) {
+		if !shutdownBridge(s, bg, disconnectClient, closeStores, defaultShutdownTimeout) {
+			closeMessageStoreOnExit = false
+			closeContainerOnExit = false
+			logger.Warnf("Shutdown timed out waiting for active work")
+		}
 	}
 
 	// Create channel to track connection success
@@ -190,12 +218,12 @@ func main() {
 	if client.Store.ID == nil {
 		// No ID stored, this is a new client, need to pair with phone
 		qrChan, _ := client.GetQRChannel(rootCtx)
-		err = client.ConnectContext(rootCtx)
+		err = client.ConnectContext(connLife.Context())
 		if err != nil {
 			if rootCtx.Err() != nil {
 				stopSignals()
 				_ = removePairingQR(cfg.StoreDir)
-				shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+				runShutdown(nil)
 				return
 			}
 			logger.Errorf("Failed to connect: %v", err)
@@ -225,12 +253,12 @@ func main() {
 		case <-rootCtx.Done():
 			stopSignals()
 			_ = removePairingQR(cfg.StoreDir)
-			shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+			runShutdown(nil)
 			return
 		case <-time.After(3 * time.Minute):
 			_ = removePairingQR(cfg.StoreDir)
 			logger.Errorf("Timeout waiting for QR code scan")
-			shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+			runShutdown(nil)
 			return
 		}
 	} else {
@@ -238,11 +266,11 @@ func main() {
 		if err := removePairingQR(cfg.StoreDir); err != nil {
 			logger.Warnf("Failed to remove stale pairing QR file: %v", err)
 		}
-		err = client.ConnectContext(rootCtx)
+		err = client.ConnectContext(connLife.Context())
 		if err != nil {
 			if rootCtx.Err() != nil {
 				stopSignals()
-				shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+				runShutdown(nil)
 				return
 			}
 			logger.Errorf("Failed to connect: %v", err)
@@ -254,13 +282,21 @@ func main() {
 	// Wait a moment for connection to stabilize
 	if !sleepContext(rootCtx, 2*time.Second) {
 		stopSignals()
-		shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+		runShutdown(nil)
 		return
 	}
 
 	if !client.IsConnected() {
 		logger.Errorf("Failed to establish stable connection")
-		shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+		runShutdown(nil)
+		return
+	}
+
+	// Keep the established WhatsApp socket alive across HTTP drain on SIGINT/SIGTERM;
+	// connLife is cancelled only at the explicit disconnectClient step.
+	if !connLife.DetachFromStartup() {
+		stopSignals()
+		runShutdown(nil)
 		return
 	}
 
@@ -282,7 +318,5 @@ func main() {
 	<-rootCtx.Done()
 	stopSignals()
 	fmt.Println("Disconnecting...")
-	if !shutdownBridge(srv, bg, disconnectClient, closeStores, defaultShutdownTimeout) {
-		logger.Warnf("Shutdown timed out waiting for active work")
-	}
+	runShutdown(srv)
 }

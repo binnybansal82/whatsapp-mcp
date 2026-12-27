@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -520,5 +522,428 @@ func TestHandleHistorySyncContextCancelsBetweenConversations(t *testing.T) {
 	}
 	if len(chats) != 0 {
 		t.Fatalf("expected 0 chats stored after cancelled history sync, got %d", len(chats))
+	}
+}
+
+func TestConnectionLifetimePreservesStartupCancelAndSurvivesHTTPDrain(t *testing.T) {
+	// 1. Before DetachFromStartup, cancelling rootCtx cancels connLife immediately.
+	startupCtx, cancelStartup := context.WithCancel(context.Background())
+	startupConn := newConnectionLifetime(startupCtx)
+	defer startupConn.Cancel()
+
+	cancelStartup()
+	select {
+	case <-startupConn.Context().Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("connectionLifetime was not cancelled during startup when rootCtx fired")
+	}
+	if startupConn.DetachFromStartup() {
+		t.Fatal("DetachFromStartup returned true after startupCtx already fired")
+	}
+
+	// 2. After DetachFromStartup, rootCtx firing leaves connLife alive through HTTP
+	// drain and cancels it only at the explicit disconnect step.
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	connLife := newConnectionLifetime(rootCtx)
+	defer connLife.Cancel()
+
+	if !connLife.DetachFromStartup() {
+		t.Fatal("DetachFromStartup returned false before rootCtx fired")
+	}
+
+	inFlightStarted := make(chan struct{})
+	shutdownTriggered := make(chan struct{})
+	var connAliveDuringDrain atomic.Bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/inflight", func(w http.ResponseWriter, r *http.Request) {
+		close(inFlightStarted)
+		<-shutdownTriggered
+		// Give shutdownBridge a moment to enter HTTP drain after rootCtx cancelled.
+		time.Sleep(25 * time.Millisecond)
+		connAliveDuringDrain.Store(connLife.Context().Err() == nil)
+		w.WriteHeader(http.StatusOK)
+	})
+	ln := newPipeListener()
+	srv := newManagedHTTPServer(mux)
+	srv.ln = ln
+	go func() { _ = srv.server.Serve(ln) }()
+
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{DialContext: ln.DialContext},
+	}
+	reqDone := make(chan error, 1)
+	go func() {
+		resp, err := client.Get("http://bridge.local/inflight")
+		if err != nil {
+			reqDone <- err
+			return
+		}
+		resp.Body.Close()
+		reqDone <- nil
+	}()
+
+	select {
+	case <-inFlightStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight request")
+	}
+
+	var mu sync.Mutex
+	var events []string
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+
+	// Simulate SIGINT/SIGTERM cancelling rootCtx and triggering shutdownBridge.
+	cancelRoot()
+	shutdownDone := make(chan bool, 1)
+	go func() {
+		ok := shutdownBridge(
+			srv,
+			newBGTracker(rootCtx),
+			func() {
+				if connLife.Context().Err() != nil {
+					t.Error("connLife was cancelled before disconnect ran")
+				}
+				connLife.Cancel()
+				record("disconnect")
+			},
+			func() {
+				if connLife.Context().Err() == nil {
+					t.Error("connLife was still active when closeStorage ran")
+				}
+				record("close_storage")
+			},
+			3*time.Second,
+		)
+		shutdownDone <- ok
+	}()
+	close(shutdownTriggered)
+
+	select {
+	case err := <-reqDone:
+		if err != nil {
+			t.Fatalf("in-flight request failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight request to finish")
+	}
+
+	select {
+	case ok := <-shutdownDone:
+		if !ok {
+			t.Fatal("shutdownBridge returned false, want true")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdownBridge timed out")
+	}
+
+	if !connAliveDuringDrain.Load() {
+		t.Fatal("connection context was cancelled before HTTP drain completed")
+	}
+	if connLife.Context().Err() == nil {
+		t.Fatal("connection context was not cancelled by disconnect")
+	}
+
+	mu.Lock()
+	got := append([]string(nil), events...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != "disconnect" || got[1] != "close_storage" {
+		t.Fatalf("shutdown order = %v, want [disconnect close_storage]", got)
+	}
+}
+
+type blockingSendClient struct {
+	fakeSendClient
+	started     chan struct{}
+	release     chan struct{}
+	ctxErr      atomic.Value
+	sendCalled  atomic.Int32
+	startOnce   sync.Once
+}
+
+func (b *blockingSendClient) SendMessage(ctx context.Context, to types.JID, message *waProto.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	b.sendCalled.Add(1)
+	b.startOnce.Do(func() { close(b.started) })
+	select {
+	case <-b.release:
+		return b.fakeSendClient.SendMessage(ctx, to, message, extra...)
+	case <-ctx.Done():
+		b.ctxErr.Store(ctx.Err())
+		return whatsmeow.SendResponse{}, ctx.Err()
+	}
+}
+
+func TestSendHandlerSurvivesCallerDisconnect(t *testing.T) {
+	dir := t.TempDir()
+	cfg := allowUnauthenticatedConfig(dir)
+	store, err := NewMessageStore(dir)
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	recipient := "15550100910@s.whatsapp.net"
+	sc := &blockingSendClient{
+		fakeSendClient: fakeSendClient{
+			connected: true,
+			selfUser:  "15550100000",
+			nextResp: whatsmeow.SendResponse{
+				ID:        "WA-CALLER-DISC-1",
+				Timestamp: time.Unix(1700070000, 0).UTC(),
+			},
+		},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+	defer cancelShutdown()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/send", newSendHandlerWithContext(shutdownCtx, sc, store, cfg))
+	ln := newPipeListener()
+	srv := newManagedHTTPServerWithContext(shutdownCtx, cancelShutdown, mux)
+	srv.ln = ln
+	go func() { _ = srv.server.Serve(ln) }()
+	defer shutdownBridge(srv, nil, nil, nil, 2*time.Second)
+
+	callerCtx, cancelCaller := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(
+		callerCtx,
+		http.MethodPost,
+		"http://bridge.local/api/send",
+		bytes.NewBufferString(`{"recipient":"`+recipient+`","message":"survive caller disconnect"}`),
+	)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	client := &http.Client{
+		Transport: &http.Transport{DialContext: ln.DialContext},
+	}
+	clientDone := make(chan error, 1)
+	go func() {
+		resp, err := client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+		clientDone <- err
+	}()
+
+	select {
+	case <-sc.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SendMessage to start")
+	}
+
+	// Disconnect the HTTP caller while SendMessage is awaiting acknowledgement.
+	cancelCaller()
+	select {
+	case err := <-clientDone:
+		if err == nil {
+			t.Fatal("expected caller request to fail on caller disconnect")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("caller request did not return after cancel")
+	}
+
+	// Give any spurious cancellation time to propagate; SendMessage must stay alive.
+	time.Sleep(30 * time.Millisecond)
+	if v := sc.ctxErr.Load(); v != nil {
+		t.Fatalf("caller disconnect cancelled SendMessage context: %v", v)
+	}
+
+	// Release acknowledgement and wait for the handler to persist the message.
+	close(sc.release)
+	if !srv.waitHandlers(2 * time.Second) {
+		t.Fatal("send handler did not finish after release")
+	}
+
+	var storedContent string
+	if err := store.db.QueryRow(
+		"SELECT content FROM messages WHERE id = ? AND chat_jid = ?",
+		"WA-CALLER-DISC-1", recipient,
+	).Scan(&storedContent); err != nil {
+		t.Fatalf("expected sent message to be persisted after caller disconnect: %v", err)
+	}
+	if storedContent != "survive caller disconnect" {
+		t.Fatalf("stored content = %q, want %q", storedContent, "survive caller disconnect")
+	}
+}
+
+func TestSendHandlerCancelsOnForcedShutdown(t *testing.T) {
+	dir := t.TempDir()
+	cfg := allowUnauthenticatedConfig(dir)
+	store, err := NewMessageStore(dir)
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	recipient := "15550100911@s.whatsapp.net"
+	sc := &blockingSendClient{
+		fakeSendClient: fakeSendClient{
+			connected: true,
+			selfUser:  "15550100000",
+			nextResp: whatsmeow.SendResponse{
+				ID:        "WA-FORCED-SHUTDOWN-1",
+				Timestamp: time.Unix(1700070100, 0).UTC(),
+			},
+		},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/send", newSendHandlerWithContext(shutdownCtx, sc, store, cfg))
+	ln := newPipeListener()
+	srv := newManagedHTTPServerWithContext(shutdownCtx, cancelShutdown, mux)
+	srv.ln = ln
+	go func() { _ = srv.server.Serve(ln) }()
+
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{DialContext: ln.DialContext},
+	}
+	go func() {
+		resp, err := client.Post(
+			"http://bridge.local/api/send",
+			"application/json",
+			bytes.NewBufferString(`{"recipient":"`+recipient+`","message":"cancel on forced shutdown"}`),
+		)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-sc.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SendMessage to start")
+	}
+
+	ok := shutdownBridge(srv, newBGTracker(context.Background()), nil, func() { _ = store.Close() }, 80*time.Millisecond)
+	if !ok {
+		t.Fatal("shutdownBridge returned false after forced shutdown cancelled /api/send")
+	}
+	if v := sc.ctxErr.Load(); v == nil {
+		t.Fatal("expected SendMessage context to be cancelled on forced shutdown")
+	}
+}
+
+type blockingDownloadClient struct {
+	started   chan struct{}
+	cancelled atomic.Bool
+	onCancel  func()
+	startOnce sync.Once
+}
+
+func (b *blockingDownloadClient) ResolvePNForLID(types.JID) (types.JID, bool, error) {
+	return types.JID{}, false, nil
+}
+
+func (b *blockingDownloadClient) LookupLIDForPN(types.JID) (types.JID, bool, error) {
+	return types.JID{}, false, nil
+}
+
+func (b *blockingDownloadClient) Download(ctx context.Context, _ whatsmeow.DownloadableMessage) ([]byte, error) {
+	b.startOnce.Do(func() { close(b.started) })
+	<-ctx.Done()
+	b.cancelled.Store(true)
+	if b.onCancel != nil {
+		b.onCancel()
+	}
+	return nil, ctx.Err()
+}
+
+func TestDownloadHandlerCancelsOnForcedShutdown(t *testing.T) {
+	dir := t.TempDir()
+	cfg := allowUnauthenticatedConfig(dir)
+	store, err := NewMessageStore(dir)
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	chatJID := "15550100920@s.whatsapp.net"
+	ts := time.Unix(1700070200, 0).UTC()
+	if err := store.StoreChat(chatJID, "Download Shutdown Test", ts); err != nil {
+		t.Fatalf("StoreChat: %v", err)
+	}
+	if err := store.StoreMessage(
+		"DL-SHUTDOWN-1", chatJID, "15550100920", "caption", ts, false,
+		"image", "blocked.jpg", "https://mmg.whatsapp.net/v/t62/synth.enc?ccb=11-4",
+		[]byte{1, 2}, []byte{3, 4}, []byte{5, 6}, 12,
+	); err != nil {
+		t.Fatalf("StoreMessage: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []string
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+
+	dl := &blockingDownloadClient{
+		started: make(chan struct{}),
+		onCancel: func() {
+			record("download_cancelled")
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/download", newDownloadHandler(dl, store, cfg))
+	ln := newPipeListener()
+	srv := newManagedHTTPServer(mux)
+	srv.ln = ln
+	go func() { _ = srv.server.Serve(ln) }()
+
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{DialContext: ln.DialContext},
+	}
+	body, _ := json.Marshal(DownloadMediaRequest{MessageID: "DL-SHUTDOWN-1", ChatJID: chatJID})
+	go func() {
+		resp, err := client.Post("http://bridge.local/api/download", "application/json", bytes.NewReader(body))
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-dl.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Download to start")
+	}
+
+	ok := shutdownBridge(
+		srv,
+		newBGTracker(context.Background()),
+		func() { record("disconnect") },
+		func() {
+			record("close_storage")
+			_ = store.Close()
+		},
+		80*time.Millisecond,
+	)
+	if !ok {
+		t.Fatal("shutdownBridge returned false after forced shutdown cancelled /api/download")
+	}
+	if !dl.cancelled.Load() {
+		t.Fatal("expected Download context to be cancelled on forced shutdown")
+	}
+
+	mu.Lock()
+	got := append([]string(nil), events...)
+	mu.Unlock()
+	want := []string{"download_cancelled", "disconnect", "close_storage"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("shutdown order = %v, want %v", got, want)
 	}
 }
