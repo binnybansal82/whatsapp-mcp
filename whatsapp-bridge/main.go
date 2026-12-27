@@ -1382,7 +1382,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	// Extract text content
 	content := extractTextContent(msg.Message)
-	notifyLiveCaption(msg.Info.ID, content)
+	notifyLiveCaption(chatJID, msg.Info.ID, content)
 
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)
@@ -1700,15 +1700,43 @@ func extractDirectPathFromURL(rawURL string) string {
 	return pathPart
 }
 
+type liveCaptionWaitKey struct {
+	chatJID   string
+	messageID string
+}
+
 // liveCaptionWaits lets /api/refetch-caption observe captions from a live proto
 // (placeholder resend or on-demand history), not from a store recopy.
-var liveCaptionWaits sync.Map // map[string]chan string
+var liveCaptionWaits sync.Map // map[liveCaptionWaitKey]chan string
 
-func notifyLiveCaption(id, caption string) {
-	if id == "" {
+func normalizeCaptionChatJID(rawChatJID string) string {
+	trimmed := strings.TrimSpace(rawChatJID)
+	if trimmed == "" {
+		return ""
+	}
+	if parsed, err := types.ParseJID(trimmed); err == nil && parsed.User != "" && parsed.Server != "" {
+		return parsed.ToNonAD().String()
+	}
+	return trimmed
+}
+
+func canonicalCaptionChatJID(resolver lidResolver, chatJID types.JID) string {
+	nonAD := chatJID.ToNonAD()
+	if resolver != nil && nonAD.Server == types.HiddenUserServer {
+		if pn, ok, err := resolver.ResolvePNForLID(nonAD); err == nil && ok && !pn.IsEmpty() {
+			return pn.ToNonAD().String()
+		}
+	}
+	return nonAD.String()
+}
+
+func notifyLiveCaption(chatJID, id, caption string) {
+	chatKey := normalizeCaptionChatJID(chatJID)
+	id = strings.TrimSpace(id)
+	if chatKey == "" || id == "" {
 		return
 	}
-	if ch, ok := liveCaptionWaits.Load(id); ok {
+	if ch, ok := liveCaptionWaits.Load(liveCaptionWaitKey{chatJID: chatKey, messageID: id}); ok {
 		select {
 		case ch.(chan string) <- caption:
 		default:
@@ -1910,6 +1938,7 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 		}
 		results := make([]itemResult, len(req.Messages))
 		waiters := make([]chan string, len(req.Messages))
+		waitKeys := make([]liveCaptionWaitKey, len(req.Messages))
 		chatsToFallback := map[string]types.JID{}
 
 		for i, item := range req.Messages {
@@ -1941,12 +1970,17 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 			}
 			senderJID := parseProbablySenderJID(item.Sender, chatStr)
 			ch := make(chan string, 1)
+			waitKey := liveCaptionWaitKey{
+				chatJID:   canonicalCaptionChatJID(client, chatJID),
+				messageID: msgID,
+			}
 			waiters[i] = ch
-			liveCaptionWaits.Store(msgID, ch)
+			waitKeys[i] = waitKey
+			liveCaptionWaits.Store(waitKey, ch)
 			peerMsg := client.BuildUnavailableMessageRequest(chatJID, senderJID, msgID)
 			if _, err := client.SendPeerMessage(context.Background(), peerMsg); err != nil {
 				results[i].Error = fmt.Sprintf("placeholder resend request failed: %v", err)
-				liveCaptionWaits.Delete(msgID)
+				liveCaptionWaits.Delete(waitKey)
 				waiters[i] = nil
 				continue
 			}
@@ -1969,7 +2003,7 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 				results[i].Caption = cap
 				results[i].Source = "live_proto"
 				results[i].Error = ""
-				liveCaptionWaits.Delete(msgID)
+				liveCaptionWaits.Delete(waitKeys[i])
 				waiters[i] = nil
 			case <-time.After(wait):
 			}
@@ -2031,7 +2065,7 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 					}
 					results[i].Source = "not_fetched"
 				}
-				liveCaptionWaits.Delete(msgID)
+				liveCaptionWaits.Delete(waitKeys[i])
 			}
 		} else {
 			for i, ch := range waiters {
@@ -2044,7 +2078,7 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 						results[i].Error = "could not read the live proto"
 					}
 				}
-				liveCaptionWaits.Delete(results[i].MessageID)
+				liveCaptionWaits.Delete(waitKeys[i])
 			}
 		}
 
@@ -2673,7 +2707,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
 					msgID = *msg.Message.Key.ID
 				}
-				notifyLiveCaption(msgID, content)
+				notifyLiveCaption(chatJID, msgID, content)
 
 				// Get message timestamp
 				timestamp := time.Time{}

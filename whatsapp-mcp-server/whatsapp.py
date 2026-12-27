@@ -274,8 +274,9 @@ def verify_account_binding(
 ) -> dict:
     """Verify that the local store, bridge API address, and expected linked
     identity belong together without exposing any phone number. Requires
-    positive identity evidence when expected_identity is configured and a
-    present, matching bridge account label when account is configured."""
+    positive identity evidence and a non-empty matching account label on both
+    sides whenever expected_identity is configured, and a present, matching
+    bridge account label whenever account is configured."""
     cfg = config if config is not None else load_account_config()
     errors: List[str] = list(cfg.config_errors)
 
@@ -284,6 +285,10 @@ def verify_account_binding(
         store_status = "unconfigured"
         store_match: Optional[bool] = None
     else:
+        if not cfg.account:
+            errors.append(
+                "WHATSAPP_ACCOUNT must be configured when WHATSAPP_EXPECTED_JID is set"
+            )
         linked_raw = _read_store_linked_identity(cfg.session_db_path)
         linked_norm = _normalize_identity(linked_raw or "")
         if not linked_norm:
@@ -331,6 +336,12 @@ def verify_account_binding(
                         )
                     else:
                         bridge_account_match = True
+                elif exp_norm:
+                    bridge_account_match = False
+                    if not reported_account:
+                        errors.append(
+                            "bridge did not report an account label for expected-identity verification"
+                        )
                 if bridge_match is False or bridge_status == "mismatch":
                     errors.append("bridge linked identity does not match expected identity")
                 elif exp_norm:

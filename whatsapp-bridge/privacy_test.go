@@ -208,7 +208,7 @@ func TestRefetchCaptionRefusesLockedChatAndAliases(t *testing.T) {
 		},
 		onUnavailable: func(chat, sender types.JID, id string) error {
 			if id == "UNLOCKED_CAP_1" {
-				notifyLiveCaption(id, "recovered unlocked caption")
+				notifyLiveCaption(chat.String(), id, "recovered unlocked caption")
 			}
 			return nil
 		},
@@ -647,5 +647,133 @@ func TestLockedGuardFailsClosedOnAliasLookupError(t *testing.T) {
 	}
 	if len(bfClient.unavailableCalls) != 0 || len(bfClient.historyCalls) != 0 {
 		t.Fatalf("backfill-vcard sent peer messages despite alias lookup error")
+	}
+}
+
+func TestRefetchCaptionCorrelatesByCanonicalChatAndMessageID(t *testing.T) {
+	origStoreDir := storeDir
+	storeDir = t.TempDir()
+	t.Cleanup(func() { storeDir = origStoreDir })
+	allowUnauthenticatedForTest(t)
+
+	store, err := NewMessageStore()
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	ts := time.Unix(1700031000, 0).UTC()
+	unlockedGroup := "120363000000009999@g.us"
+	lockedChat := "15550100999@s.whatsapp.net"
+	unlockedPN := "15550100460@s.whatsapp.net"
+	unlockedLID := "910000000460@lid"
+
+	for _, c := range []struct {
+		jid, name string
+		locked    bool
+	}{
+		{unlockedGroup, "Unlocked Group", false},
+		{lockedChat, "Locked Vault", true},
+		{unlockedPN, "Unlocked Direct", false},
+	} {
+		if err := store.StoreChat(c.jid, c.name, ts); err != nil {
+			t.Fatalf("StoreChat %s: %v", c.jid, err)
+		}
+		if c.locked {
+			if err := store.SetChatLocked(c.jid, true); err != nil {
+				t.Fatalf("SetChatLocked %s: %v", c.jid, err)
+			}
+		}
+	}
+
+	// 1. Different chat's notification with the same message ID must not satisfy
+	// the unlocked waiter, while the matching unlocked notification still succeeds.
+	dupMsgID := "msg-dup-caption-1"
+	var wrongDelivered bool
+	client := &fakeBackfillClient{
+		connected: true,
+		loggedIn:  true,
+		onUnavailable: func(_ types.JID, _ types.JID, id string) error {
+			notifyLiveCaption(lockedChat, id, "LOCKED_SECRET_CAPTION")
+			if ch, ok := liveCaptionWaits.Load(liveCaptionWaitKey{chatJID: unlockedGroup, messageID: id}); ok {
+				if len(ch.(chan string)) > 0 {
+					wrongDelivered = true
+				}
+			}
+			notifyLiveCaption(unlockedGroup, id, "UNLOCKED_EXPECTED_CAPTION")
+			return nil
+		},
+	}
+	handler := newRefetchCaptionHandler(client, store)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/refetch-caption", strings.NewReader(
+		`{"messages":[{"chat_jid":"`+unlockedGroup+`","message_id":"`+dupMsgID+`","sender":"15550100202"}]}`,
+	))
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if wrongDelivered {
+		t.Fatal("notification from locked chat satisfied unlocked waiter")
+	}
+	var resp struct {
+		OK      bool `json:"ok"`
+		Results []struct {
+			ChatJID   string `json:"chat_jid"`
+			MessageID string `json:"message_id"`
+			Caption   string `json:"caption"`
+			Source    string `json:"source"`
+			Error     string `json:"error"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].Source != "live_proto" || resp.Results[0].Caption != "UNLOCKED_EXPECTED_CAPTION" {
+		t.Fatalf("unexpected refetch result: %+v", resp.Results)
+	}
+	if _, leaked := liveCaptionWaits.Load(liveCaptionWaitKey{chatJID: unlockedGroup, messageID: dupMsgID}); leaked {
+		t.Fatal("waiter key leaked in liveCaptionWaits")
+	}
+
+	// 2. Unlocked @lid request correlates canonically with its resolved PN chat
+	// (including AD suffix stripping) while ignoring colliding IDs from other chats.
+	lidMsgID := "msg-dup-caption-2"
+	wrongDelivered = false
+	lidClient := &fakeBackfillClient{
+		connected: true,
+		loggedIn:  true,
+		lidMap: map[string]types.JID{
+			unlockedLID: types.NewJID("15550100460", types.DefaultUserServer),
+		},
+		onUnavailable: func(_ types.JID, _ types.JID, id string) error {
+			notifyLiveCaption(lockedChat, id, "LOCKED_SECRET_2")
+			if ch, ok := liveCaptionWaits.Load(liveCaptionWaitKey{chatJID: unlockedPN, messageID: id}); ok {
+				if len(ch.(chan string)) > 0 {
+					wrongDelivered = true
+				}
+			}
+			notifyLiveCaption("15550100460:3@s.whatsapp.net", id, "UNLOCKED_PN_CAPTION")
+			return nil
+		},
+	}
+	lidHandler := newRefetchCaptionHandler(lidClient, store)
+	lidRec := httptest.NewRecorder()
+	lidReq := httptest.NewRequest(http.MethodPost, "/api/refetch-caption", strings.NewReader(
+		`{"messages":[{"chat_jid":"`+unlockedLID+`","message_id":"`+lidMsgID+`","sender":"`+unlockedLID+`"}]}`,
+	))
+	lidHandler.ServeHTTP(lidRec, lidReq)
+	if lidRec.Code != http.StatusOK {
+		t.Fatalf("lid status = %d, want 200 (body=%s)", lidRec.Code, lidRec.Body.String())
+	}
+	if wrongDelivered {
+		t.Fatal("notification from locked chat satisfied LID-canonicalized unlocked waiter")
+	}
+	resp.Results = nil
+	if err := json.Unmarshal(lidRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode lid response: %v", err)
+	}
+	if len(resp.Results) != 1 || resp.Results[0].Source != "live_proto" || resp.Results[0].Caption != "UNLOCKED_PN_CAPTION" {
+		t.Fatalf("unexpected lid refetch result: %+v", resp.Results)
 	}
 }

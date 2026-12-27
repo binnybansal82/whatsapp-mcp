@@ -52,6 +52,7 @@ REQUIRED_GO_TESTS = frozenset({
     "TestBackfillVCardAuthAndValidation",
     "TestDownloadHandlerRefusesLockedChatAndAliases",
     "TestRefetchCaptionRefusesLockedChatAndAliases",
+    "TestRefetchCaptionCorrelatesByCanonicalChatAndMessageID",
     "TestSendHandlerAllowsLockedChat",
     "TestSendHandlerMediaPathStagingConfinement",
     "TestPairingQRPermissionsAndLifecycle",
@@ -188,8 +189,8 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
         "group_jid": "120363000000009999@g.us",
         "locked_jid": "15550100999@s.whatsapp.net",
         "locked_only_jid": "15550100998@s.whatsapp.net",
-        "unlocked_padel_group": "120363022206532129@g.us",
-        "locked_padel_group": "120363312353058639@g.us",
+        "unlocked_padel_group": "120363000000007601@g.us",
+        "locked_padel_group": "120363000000007602@g.us",
         "unlocked_padel_discover_group": "120363000000007701@g.us",
         "locked_padel_discover_group": "120363000000007702@g.us",
         "tomorrow_iso": tomorrow_iso,
@@ -258,6 +259,16 @@ def _seed_synthetic_data(db_path: str, store_dir: str) -> dict[str, str]:
                 msg("msg-padel-disc-open", seed["unlocked_padel_discover_group"], "15550100202", padel_post("UNLOCKED DISCOVER CLUB", "discopen1"), 15),
                 msg("msg-padel-disc-locked", seed["locked_padel_discover_group"], "15550100999", padel_post("LOCKED DISCOVER CLUB", "disclock1"), 15),
             ],
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS padel_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO padel_config (key, value) VALUES (?, ?)",
+            (
+                "padel_match_groups",
+                json.dumps([seed["unlocked_padel_group"], seed["locked_padel_group"]]),
+            ),
         )
         conn.commit()
     finally:
@@ -926,6 +937,90 @@ class BridgeVerificationTests(unittest.TestCase):
             no_acct_res = self.wa.verify_account_binding(unlinked_cfg, check_bridge=True)
             self.assertFalse(no_acct_res["ok"], no_acct_res)
             self.assertIs(no_acct_res["bridge_account_match"], False)
+
+        # 3d. Independently matched synthetic accounts with a crossed API address must fail
+        # both when WHATSAPP_ACCOUNT is omitted (R2-1) and when WHATSAPP_ACCOUNT is set.
+        beta_matched_status = {
+            "ok": True,
+            "connected": True,
+            "logged_in": True,
+            "commit": self.env["expected_commit"],
+            "account": "beta-synthetic",
+            "identity_configured": True,
+            "identity_status": "matched",
+            "identity_match": True,
+        }
+        expected_only_crossed_cfg = self.wa.load_account_config({
+            "WHATSAPP_STORE_DIR": str(alias_dir),
+            "WHATSAPP_API_BASE_URL": "https://bridge-b.invalid/api",
+            "WHATSAPP_EXPECTED_JID": self.env["expected_jid"],
+        })
+        with unittest.mock.patch.object(self.wa.requests, "get", return_value=_FakeStatusResp(beta_matched_status)):
+            expected_only_res = self.wa.verify_account_binding(expected_only_crossed_cfg, check_bridge=True)
+            self.assertFalse(expected_only_res["ok"], expected_only_res)
+            self.assertIs(expected_only_res["bridge_account_match"], False)
+            self.assertTrue(
+                any("WHATSAPP_ACCOUNT must be configured" in e for e in expected_only_res["errors"]),
+                expected_only_res,
+            )
+
+            alpha_crossed_cfg = self.wa.load_account_config({
+                "WHATSAPP_ACCOUNT": "alpha-synthetic",
+                "WHATSAPP_STORE_DIR": str(alias_dir),
+                "WHATSAPP_API_BASE_URL": "https://bridge-b.invalid/api",
+                "WHATSAPP_EXPECTED_JID": self.env["expected_jid"],
+            })
+            alpha_crossed_res = self.wa.verify_account_binding(alpha_crossed_cfg, check_bridge=True)
+            self.assertFalse(alpha_crossed_res["ok"], alpha_crossed_res)
+            self.assertIs(alpha_crossed_res["bridge_account_match"], False)
+
+            saved_guard_env = {
+                k: os.environ.get(k)
+                for k in (
+                    "WHATSAPP_ACCOUNT",
+                    "WHATSAPP_EXPECTED_JID",
+                    "WHATSAPP_STORE_DIR",
+                    "WHATSAPP_MESSAGES_DB_PATH",
+                    "WHATSAPP_SESSION_DB_PATH",
+                    "WHATSAPP_API_BASE_URL",
+                )
+            }
+            orig_db_r2 = self.wa.MESSAGES_DB_PATH
+            orig_acct_r2 = self.wa.WHATSAPP_ACCOUNT
+            orig_exp_r2 = self.wa.WHATSAPP_EXPECTED_JID
+            orig_api_r2 = self.wa.WHATSAPP_API_BASE_URL
+            try:
+                self.wa.MESSAGES_DB_PATH = str(alias_msg_db)
+                self.wa.WHATSAPP_ACCOUNT = ""
+                self.wa.WHATSAPP_EXPECTED_JID = self.env["expected_jid"]
+                self.wa.WHATSAPP_API_BASE_URL = "https://bridge-b.invalid/api"
+                os.environ.pop("WHATSAPP_ACCOUNT", None)
+                os.environ.pop("WHATSAPP_MESSAGES_DB_PATH", None)
+                os.environ.pop("WHATSAPP_SESSION_DB_PATH", None)
+                os.environ["WHATSAPP_STORE_DIR"] = str(alias_dir)
+                os.environ["WHATSAPP_EXPECTED_JID"] = self.env["expected_jid"]
+                os.environ["WHATSAPP_API_BASE_URL"] = "https://bridge-b.invalid/api"
+                guard_ok, guard_err = self.wa._verify_bridge_account_guard()
+                self.assertFalse(guard_ok, "guard must reject expected-identity-only crossed bridge")
+                self.assertIn("WHATSAPP_ACCOUNT must be configured", guard_err)
+
+                # Legacy behavior: when both WHATSAPP_ACCOUNT and WHATSAPP_EXPECTED_JID are unset,
+                # the pre-request guard stays open.
+                self.wa.WHATSAPP_EXPECTED_JID = ""
+                os.environ.pop("WHATSAPP_EXPECTED_JID", None)
+                legacy_ok, legacy_err = self.wa._verify_bridge_account_guard()
+                self.assertTrue(legacy_ok, legacy_err)
+                self.assertEqual(legacy_err, "")
+            finally:
+                self.wa.MESSAGES_DB_PATH = orig_db_r2
+                self.wa.WHATSAPP_ACCOUNT = orig_acct_r2
+                self.wa.WHATSAPP_EXPECTED_JID = orig_exp_r2
+                self.wa.WHATSAPP_API_BASE_URL = orig_api_r2
+                for k, v in saved_guard_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
         # Crossed local store + matched bridge must fail BOTH verify_account_binding AND _verify_bridge_account_guard (R3).
         crossed_store_cfg = self.wa.load_account_config({
