@@ -41,11 +41,15 @@ func (s whatsmeowStatusSource) LinkedJID() string {
 	return ""
 }
 
-func newStatusHandler(client *whatsmeow.Client) http.HandlerFunc {
-	return newStatusHandlerWithSource(whatsmeowStatusSource{client: client})
+func newStatusHandler(client *whatsmeow.Client, cfg bridgeConfig) http.HandlerFunc {
+	return newStatusHandlerWithSource(whatsmeowStatusSource{client: client}, cfg)
 }
 
-func newStatusHandlerWithSource(src statusSource) http.HandlerFunc {
+func newStatusHandlerWithSource(src statusSource, cfg bridgeConfig) http.HandlerFunc {
+	commit := cfg.Commit
+	if commit == "" {
+		commit = buildCommit
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		connected := false
@@ -56,19 +60,19 @@ func newStatusHandlerWithSource(src statusSource) http.HandlerFunc {
 			loggedIn = src.IsLoggedIn()
 			linkedJID = src.LinkedJID()
 		}
-		configured, identityStatus, identityMatch := evaluateIdentityMatch(expectedIdentity, linkedJID)
+		configured, identityStatus, identityMatch := evaluateIdentityMatch(cfg.ExpectedIdentity, linkedJID)
 		ok := connected && loggedIn && (identityMatch == nil || *identityMatch)
 		resp := map[string]interface{}{
 			"ok":                  ok,
 			"connected":           connected,
 			"logged_in":           loggedIn,
-			"commit":              buildCommit,
+			"commit":              commit,
 			"identity_configured": configured,
 			"identity_status":     identityStatus,
 			"identity_match":      identityMatch,
 		}
-		if accountName != "" {
-			resp["account"] = accountName
+		if cfg.AccountName != "" {
+			resp["account"] = cfg.AccountName
 		}
 		json.NewEncoder(w).Encode(resp)
 	}
@@ -79,9 +83,40 @@ type liveCaptionWaitKey struct {
 	messageID string
 }
 
-// liveCaptionWaits lets /api/refetch-caption observe captions from a live proto
+// captionWaiters lets /api/refetch-caption observe captions from a live proto
 // (placeholder resend or on-demand history), not from a store recopy.
-var liveCaptionWaits sync.Map // map[liveCaptionWaitKey]chan string
+type captionWaiters struct {
+	waits sync.Map // map[liveCaptionWaitKey]chan string
+}
+
+func newCaptionWaiters() *captionWaiters {
+	return &captionWaiters{}
+}
+
+func (cw *captionWaiters) store(key liveCaptionWaitKey, ch chan string) {
+	if cw == nil {
+		return
+	}
+	cw.waits.Store(key, ch)
+}
+
+func (cw *captionWaiters) delete(key liveCaptionWaitKey) {
+	if cw == nil {
+		return
+	}
+	cw.waits.Delete(key)
+}
+
+func (cw *captionWaiters) load(key liveCaptionWaitKey) (chan string, bool) {
+	if cw == nil {
+		return nil, false
+	}
+	v, ok := cw.waits.Load(key)
+	if !ok {
+		return nil, false
+	}
+	return v.(chan string), true
+}
 
 func normalizeCaptionChatJID(rawChatJID string) string {
 	trimmed := strings.TrimSpace(rawChatJID)
@@ -104,28 +139,31 @@ func canonicalCaptionChatJID(resolver lidResolver, chatJID types.JID) string {
 	return nonAD.String()
 }
 
-func notifyLiveCaption(chatJID, id, caption string) {
+func (cw *captionWaiters) notify(chatJID, id, caption string) {
+	if cw == nil {
+		return
+	}
 	chatKey := normalizeCaptionChatJID(chatJID)
 	id = strings.TrimSpace(id)
 	if chatKey == "" || id == "" {
 		return
 	}
-	if ch, ok := liveCaptionWaits.Load(liveCaptionWaitKey{chatJID: chatKey, messageID: id}); ok {
+	if ch, ok := cw.load(liveCaptionWaitKey{chatJID: chatKey, messageID: id}); ok {
 		select {
-		case ch.(chan string) <- caption:
+		case ch <- caption:
 		default:
 		}
 	}
 }
 
-func newSendHandler(sc sendClient, messageStore *MessageStore) http.HandlerFunc {
+func newSendHandler(sc sendClient, messageStore *MessageStore, cfg bridgeConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !requireBridgeToken(w, r) {
+		if !cfg.requireBridgeToken(w, r) {
 			return
 		}
 
@@ -148,7 +186,7 @@ func newSendHandler(sc sendClient, messageStore *MessageStore) http.HandlerFunc 
 		}
 
 		if req.MediaPath != "" {
-			if _, _, err := validateStagedMediaPath(req.MediaPath); err != nil {
+			if _, _, err := cfg.validateStagedMediaPath(req.MediaPath); err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				if errors.Is(err, errMediaPathNotAllowed) {
 					w.WriteHeader(http.StatusForbidden)
@@ -170,7 +208,7 @@ func newSendHandler(sc sendClient, messageStore *MessageStore) http.HandlerFunc 
 		fmt.Printf("Send request to=%s text_len=%d media=%v\n", maskJID(req.Recipient), len(req.Message), req.MediaPath != "")
 
 		// Send the message and persist it to messages.db on success
-		success, message := sendWhatsAppMessageWithClient(sc, messageStore, req.Recipient, req.Message, req.MediaPath)
+		success, message := sendWhatsAppMessageWithClient(sc, messageStore, cfg, req.Recipient, req.Message, req.MediaPath)
 		fmt.Printf("Send result to=%s success=%v\n", maskJID(req.Recipient), success)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -188,13 +226,13 @@ func newSendHandler(sc sendClient, messageStore *MessageStore) http.HandlerFunc 
 	}
 }
 
-func newDownloadHandler(client downloadClient, messageStore *MessageStore) http.HandlerFunc {
+func newDownloadHandler(client downloadClient, messageStore *MessageStore, cfg bridgeConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !requireBridgeToken(w, r) {
+		if !cfg.requireBridgeToken(w, r) {
 			return
 		}
 
@@ -256,13 +294,16 @@ type refetchCaptionClient interface {
 	SendPeerMessage(ctx context.Context, msg *waProto.Message) (whatsmeow.SendResponse, error)
 }
 
-func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *MessageStore) http.HandlerFunc {
+func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *MessageStore, cfg bridgeConfig, captions *captionWaiters) http.HandlerFunc {
+	if captions == nil {
+		captions = newCaptionWaiters()
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !requireBridgeToken(w, r) {
+		if !cfg.requireBridgeToken(w, r) {
 			return
 		}
 		var req struct {
@@ -323,11 +364,11 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 			}
 			waiters[i] = ch
 			waitKeys[i] = waitKey
-			liveCaptionWaits.Store(waitKey, ch)
+			captions.store(waitKey, ch)
 			peerMsg := client.BuildUnavailableMessageRequest(chatJID, senderJID, msgID)
 			if _, err := client.SendPeerMessage(context.Background(), peerMsg); err != nil {
 				results[i].Error = fmt.Sprintf("placeholder resend request failed: %v", err)
-				liveCaptionWaits.Delete(waitKey)
+				captions.delete(waitKey)
 				waiters[i] = nil
 				continue
 			}
@@ -350,7 +391,7 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 				results[i].Caption = cap
 				results[i].Source = "live_proto"
 				results[i].Error = ""
-				liveCaptionWaits.Delete(waitKeys[i])
+				captions.delete(waitKeys[i])
 				waiters[i] = nil
 			case <-time.After(wait):
 			}
@@ -412,7 +453,7 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 					}
 					results[i].Source = "not_fetched"
 				}
-				liveCaptionWaits.Delete(waitKeys[i])
+				captions.delete(waitKeys[i])
 			}
 		} else {
 			for i, ch := range waiters {
@@ -425,7 +466,7 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 						results[i].Error = "could not read the live proto"
 					}
 				}
-				liveCaptionWaits.Delete(waitKeys[i])
+				captions.delete(waitKeys[i])
 			}
 		}
 
@@ -438,29 +479,30 @@ func newRefetchCaptionHandler(client refetchCaptionClient, messageStore *Message
 }
 
 // newRESTMux builds the HTTP handler mux for the bridge REST API.
-func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.ServeMux {
+func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, captions *captionWaiters) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Handler for sending messages
-	mux.HandleFunc("/api/send", newSendHandler(whatsmeowSendClient{client: client}, messageStore))
+	mux.HandleFunc("/api/send", newSendHandler(whatsmeowSendClient{client: client}, messageStore, cfg))
 
 	// Handler for downloading media
-	mux.HandleFunc("/api/download", newDownloadHandler(whatsmeowDownloadClient{client: client}, messageStore))
+	mux.HandleFunc("/api/download", newDownloadHandler(whatsmeowDownloadClient{client: client}, messageStore, cfg))
 
 	// Handler for lightweight liveness/session status — used by CoS watchdog
-	mux.HandleFunc("/api/status", newStatusHandler(client))
+	mux.HandleFunc("/api/status", newStatusHandler(client, cfg))
 
 	// Ask the linked primary phone for the original message proto (caption),
 	// then return ImageMessage/VideoMessage/DocumentMessage.GetCaption().
 	// This sends a peer-data request to Binny's own device only — it does not
 	// send a chat message to the contact.
-	mux.HandleFunc("/api/refetch-caption", newRefetchCaptionHandler(whatsmeowBackfillClient{client: client}, messageStore))
+	mux.HandleFunc("/api/refetch-caption", newRefetchCaptionHandler(whatsmeowBackfillClient{client: client}, messageStore, cfg, captions))
 
 	// Backfill previously dropped or name-only WhatsApp contact cards.
 	mux.HandleFunc("/api/backfill-vcard", newBackfillVCardHandler(
 		whatsmeowBackfillClient{client: client},
 		messageStore,
 		defaultBackfillVCardConfig(),
+		cfg,
 	))
 
 	return mux
@@ -468,16 +510,16 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore) *http.Serv
 
 // Start a REST API server to expose the WhatsApp client functionality.
 // Port 0 binds an OS-assigned ephemeral loopback port (127.0.0.1:0).
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) (*http.Server, net.Listener, error) {
-	if bridgeToken == "" {
-		if bridgeAllowUnauthenticated {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, captions *captionWaiters) (*http.Server, net.Listener, error) {
+	if cfg.Token == "" {
+		if cfg.AllowUnauthenticated {
 			fmt.Println("auth: BRIDGE_TOKEN is empty; BRIDGE_ALLOW_UNAUTHENTICATED enabled (local dev/test only)")
 		} else {
 			fmt.Println("auth: BRIDGE_TOKEN is empty; protected endpoints will fail closed with 401")
 		}
 	}
-	mux := newRESTMux(client, messageStore)
-	serverAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	mux := newRESTMux(client, messageStore, cfg, captions)
+	serverAddr := fmt.Sprintf("127.0.0.1:%d", cfg.Port)
 	ln, err := net.Listen("tcp", serverAddr)
 	if err != nil {
 		return nil, nil, err

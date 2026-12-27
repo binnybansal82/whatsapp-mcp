@@ -121,7 +121,11 @@ func downloadMediaWithClient(client downloadClient, messageStore *MessageStore, 
 	var fileLength uint64
 
 	// First, check if we already have this file
-	chatDir := fmt.Sprintf("%s/%s", storeDir, strings.ReplaceAll(chatJID, ":", "_"))
+	baseDir := messageStore.dir
+	if baseDir == "" {
+		baseDir = "store"
+	}
+	chatDir := fmt.Sprintf("%s/%s", baseDir, strings.ReplaceAll(chatJID, ":", "_"))
 	localPath := ""
 
 	// Get media info from the database

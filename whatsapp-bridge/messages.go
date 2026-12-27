@@ -475,7 +475,7 @@ func messageFieldNames(msg *waProto.Message) string {
 }
 
 // Handle regular incoming messages with media support
-func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger, captions *captionWaiters) {
 	// Save message to database. Always store under the phone JID so lock
 	// status (written on the PN) applies to the live thread, not a LID twin.
 	chat := resolveToPN(client, msg.Info.Chat)
@@ -528,7 +528,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 
 	// Extract text content
 	content := extractTextContent(msg.Message)
-	notifyLiveCaption(chatJID, msg.Info.ID, content)
+	captions.notify(chatJID, msg.Info.ID, content)
 
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message)

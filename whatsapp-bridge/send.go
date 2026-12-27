@@ -127,11 +127,11 @@ func recordSentMessage(sc sendClient, messageStore *MessageStore, recipientJID t
 }
 
 // Function to send a WhatsApp message and record it in messages.db.
-func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string) {
-	return sendWhatsAppMessageWithClient(whatsmeowSendClient{client: client}, messageStore, recipient, message, mediaPath)
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, recipient string, message string, mediaPath string) (bool, string) {
+	return sendWhatsAppMessageWithClient(whatsmeowSendClient{client: client}, messageStore, cfg, recipient, message, mediaPath)
 }
 
-func sendWhatsAppMessageWithClient(sc sendClient, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessageWithClient(sc sendClient, messageStore *MessageStore, cfg bridgeConfig, recipient string, message string, mediaPath string) (bool, string) {
 	if sc == nil || !sc.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -162,7 +162,7 @@ func sendWhatsAppMessageWithClient(sc sendClient, messageStore *MessageStore, re
 	// Check if we have media to send
 	if mediaPath != "" {
 		// Validate and read media file strictly inside the allowed staging dir
-		mediaData, safeName, err := readStagedMediaFile(mediaPath)
+		mediaData, safeName, err := cfg.readStagedMediaFile(mediaPath)
 		if err != nil {
 			if errors.Is(err, errMediaPathNotAllowed) {
 				return false, err.Error()

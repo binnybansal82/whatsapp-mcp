@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -22,8 +21,6 @@ import (
 // buildCommit is injected at build time via -ldflags "-X main.buildCommit=...".
 var buildCommit = "dev"
 
-var storeDir = "store"
-
 func waitForShutdown(srv *http.Server) {
 	exitChan := make(chan os.Signal, 1)
 	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
@@ -36,29 +33,22 @@ func waitForShutdown(srv *http.Server) {
 }
 
 func main() {
-	if v := os.Getenv("WHATSAPP_STORE_DIR"); v != "" {
-		storeDir = v
-	}
-	port := 8080
-	if v := os.Getenv("WHATSAPP_PORT"); v != "" {
-		if p, err := fmt.Sscanf(v, "%d", &port); p != 1 || err != nil || port < 0 {
-			port = 8080
-		}
-	}
+	cfg := loadBridgeConfigFromEnv()
+	captions := newCaptionWaiters()
 
 	// Set up logger
 	logger := waLog.Stdout("Client", "INFO", true)
 	logger.Infof("Starting WhatsApp client...")
 
-	if os.Getenv("WHATSAPP_OFFLINE") == "1" || strings.EqualFold(os.Getenv("WHATSAPP_OFFLINE"), "true") {
-		messageStore, err := NewMessageStore()
+	if cfg.Offline {
+		messageStore, err := NewMessageStore(cfg.StoreDir)
 		if err != nil {
 			logger.Errorf("Failed to initialize message store: %v", err)
 			os.Exit(1)
 		}
 		defer messageStore.Close()
 
-		srv, ln, err := startRESTServer(nil, messageStore, port)
+		srv, ln, err := startRESTServer(nil, messageStore, cfg, captions)
 		if err != nil {
 			logger.Errorf("Failed to start REST API server: %v", err)
 			os.Exit(1)
@@ -72,7 +62,7 @@ func main() {
 	// Create database connection for storing session data
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
-	container, err := openWhatsAppSessionStore(context.Background(), storeDir, dbLog)
+	container, err := openWhatsAppSessionStore(context.Background(), cfg.StoreDir, dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
@@ -100,7 +90,7 @@ func main() {
 	}
 
 	// Initialize message store
-	messageStore, err := NewMessageStore()
+	messageStore, err := NewMessageStore(cfg.StoreDir)
 	if err != nil {
 		logger.Errorf("Failed to initialize message store: %v", err)
 		return
@@ -112,11 +102,11 @@ func main() {
 		switch v := evt.(type) {
 		case *events.Message:
 			// Process regular messages
-			handleMessage(client, messageStore, v, logger)
+			handleMessage(client, messageStore, v, logger, captions)
 
 		case *events.HistorySync:
 			// Process history sync events
-			handleHistorySync(client, messageStore, v, logger)
+			handleHistorySync(client, messageStore, v, logger, captions)
 
 		case *events.AppState:
 			if len(v.Index) >= 2 && v.Index[0] == "lock" {
@@ -144,7 +134,7 @@ func main() {
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
 			if client.IsLoggedIn() || (client.Store != nil && client.Store.ID != nil) {
-				if err := removePairingQR(storeDir); err != nil {
+				if err := removePairingQR(cfg.StoreDir); err != nil {
 					logger.Warnf("Failed to remove pairing QR file: %v", err)
 				}
 			}
@@ -185,7 +175,7 @@ func main() {
 
 		// Print QR code for pairing with phone; ensure last-qr.txt is removed once pairing finishes or exits.
 		if consumePairingQR(
-			storeDir,
+			cfg.StoreDir,
 			qrChan,
 			func(code string) {
 				fmt.Println("\nScan this QR code with your WhatsApp app:")
@@ -203,13 +193,13 @@ func main() {
 		case <-connected:
 			fmt.Println("\nSuccessfully connected and authenticated!")
 		case <-time.After(3 * time.Minute):
-			_ = removePairingQR(storeDir)
+			_ = removePairingQR(cfg.StoreDir)
 			logger.Errorf("Timeout waiting for QR code scan")
 			return
 		}
 	} else {
 		// Already logged in, remove any stale pairing QR and connect
-		if err := removePairingQR(storeDir); err != nil {
+		if err := removePairingQR(cfg.StoreDir); err != nil {
 			logger.Warnf("Failed to remove stale pairing QR file: %v", err)
 		}
 		err = client.Connect()
@@ -232,9 +222,9 @@ func main() {
 
 	// Start REST API server. In production (non-offline) mode, keep WhatsApp
 	// event ingestion running even if the REST listener fails to bind.
-	srv, _, err := startRESTServer(client, messageStore, port)
+	srv, _, err := startRESTServer(client, messageStore, cfg, captions)
 	if err != nil {
-		logger.Errorf("Failed to start REST API server on 127.0.0.1:%d (WhatsApp ingestion will continue): %v", port, err)
+		logger.Errorf("Failed to start REST API server on 127.0.0.1:%d (WhatsApp ingestion will continue): %v", cfg.Port, err)
 	}
 
 	if srv != nil {

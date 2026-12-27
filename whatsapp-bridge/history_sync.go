@@ -44,7 +44,7 @@ func resolveHistorySender(isFromMe bool, keyParticipant, infoParticipant, chatUs
 	return rawParticipant
 }
 
-func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
+func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger, captions *captionWaiters) {
 	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
 
 	syncedCount := 0
@@ -191,7 +191,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
 					msgID = *msg.Message.Key.ID
 				}
-				notifyLiveCaption(chatJID, msgID, content)
+				captions.notify(chatJID, msgID, content)
 
 				// Get message timestamp
 				timestamp := time.Time{}

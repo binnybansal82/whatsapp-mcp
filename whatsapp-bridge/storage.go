@@ -29,6 +29,7 @@ type Message struct {
 // Database handler for storing message history
 type MessageStore struct {
 	db        *sql.DB
+	dir       string
 	busySleep func(time.Duration)
 }
 
@@ -100,14 +101,17 @@ func retrySQLiteBusyWith(op func() error, maxAttempts int, baseDelay, maxDelay t
 }
 
 // Initialize message store
-func NewMessageStore() (*MessageStore, error) {
+func NewMessageStore(dir string) (*MessageStore, error) {
+	if dir == "" {
+		dir = "store"
+	}
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll(storeDir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
 	// Open SQLite database for messages with WAL mode, busy timeout, and foreign keys
-	dbPath := filepath.Join(storeDir, "messages.db")
+	dbPath := filepath.Join(dir, "messages.db")
 	dsn := fmt.Sprintf("file:%s?_journal_mode=WAL&_busy_timeout=%d&_foreign_keys=on", dbPath, sqliteBusyTimeoutMS)
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
@@ -194,7 +198,7 @@ func NewMessageStore() (*MessageStore, error) {
 	// Add locked column if it doesn't exist
 	db.Exec("ALTER TABLE chats ADD COLUMN locked BOOLEAN DEFAULT 0")
 
-	return &MessageStore{db: db}, nil
+	return &MessageStore{db: db, dir: dir}, nil
 }
 
 // Close the database connection
