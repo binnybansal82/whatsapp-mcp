@@ -51,7 +51,7 @@ cleanup() {
     local needed_kill=0 exited_early=0 wait_rc=0
     if kill -0 "$BRIDGE_PID" 2>/dev/null; then
       kill -TERM "$BRIDGE_PID" 2>/dev/null || true
-      for _ in $(seq 1 50); do kill -0 "$BRIDGE_PID" 2>/dev/null || break; sleep 0.1; done
+      for _ in $(seq 1 70); do kill -0 "$BRIDGE_PID" 2>/dev/null || break; sleep 0.1; done
       if kill -0 "$BRIDGE_PID" 2>/dev/null; then needed_kill=1; kill -KILL "$BRIDGE_PID" 2>/dev/null || true; sleep 0.1; fi
     else
       exited_early=1

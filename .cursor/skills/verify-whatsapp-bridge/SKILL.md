@@ -54,7 +54,7 @@ Artifacts are written to a fresh per-run subdirectory under `.verify-evidence/<r
 
 ## Cleanup
 
-An `EXIT` trap sends `SIGTERM` only to the started `$BRIDGE_PID` (never `pkill`/`killall`), escalates to `SIGKILL` after 5 s (failing the run if needed or if the bridge exited early/non-zero), copies `bridge.log` into the evidence dir (failing on copy error), removes `$SCRATCH`, and verifies all required evidence files are non-empty.
+An `EXIT` trap sends `SIGTERM` only to the started `$BRIDGE_PID` (never `pkill`/`killall`), escalates to `SIGKILL` after 7 s (allowing headroom past the bridge's 5 s `defaultShutdownTimeout`, and failing the run if needed or if the bridge exited early/non-zero), copies `bridge.log` into the evidence dir (failing on copy error), removes `$SCRATCH`, and verifies all required evidence files are non-empty.
 
 ## Helpers
 
