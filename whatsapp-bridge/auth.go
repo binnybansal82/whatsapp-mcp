@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"go.mau.fi/whatsmeow"
@@ -117,6 +118,35 @@ func maskJID(s string) string {
 		user = "***"
 	}
 	return user + server
+}
+
+var (
+	rawJIDLogPattern   = regexp.MustCompile(`[0-9A-Za-z._:+-]+@(?:s\.whatsapp\.net|lid|g\.us)`)
+	rawPhoneLogPattern = regexp.MustCompile(`\b\d{7,15}\b`)
+)
+
+// redactLogText masks any raw WhatsApp JIDs (@s.whatsapp.net, @lid, @g.us) and
+// raw 7-15 digit phone-like sequences in log/error strings while leaving
+// already-masked JIDs (***123@...) intact.
+func redactLogText(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := rawJIDLogPattern.ReplaceAllStringFunc(s, func(match string) string {
+		return maskJID(match)
+	})
+	out = rawPhoneLogPattern.ReplaceAllStringFunc(out, func(match string) string {
+		return maskJID(match)
+	})
+	return out
+}
+
+// redactErr formats err with raw JIDs and phone digits masked for safe logging.
+func redactErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	return redactLogText(err.Error())
 }
 
 var (

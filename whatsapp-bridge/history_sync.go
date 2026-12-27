@@ -71,7 +71,7 @@ func handleHistorySyncContext(ctx context.Context, client *whatsmeow.Client, mes
 		// Try to parse the JID
 		jid, err := types.ParseJID(chatJID)
 		if err != nil {
-			logger.Warnf("Failed to parse JID %s: %v", chatJID, err)
+			logger.Warnf("Failed to parse JID %s: %s", maskJID(chatJID), redactErr(err))
 			continue
 		}
 
@@ -177,7 +177,7 @@ func handleHistorySyncContext(ctx context.Context, client *whatsmeow.Client, mes
 				// Skip messages with no content and no media, but log it
 				if content == "" && mediaType == "" {
 					fmt.Printf("SKIP history msg id=%s chat=%s from_me=%v type=%s\n",
-						msg.Message.GetKey().GetID(), chatJID, msg.Message.GetKey().GetFromMe(), messageFieldNames(msg.Message.Message))
+						msg.Message.GetKey().GetID(), maskJID(chatJID), msg.Message.GetKey().GetFromMe(), messageFieldNames(msg.Message.Message))
 					continue
 				}
 
@@ -384,9 +384,9 @@ func requestHistorySyncWithClient(ctx context.Context, client historySyncClient,
 			if ctx.Err() != nil {
 				return
 			}
-			fmt.Printf("Failed to request history for %s: %v\n", oldest.jid, err)
+			fmt.Printf("Failed to request history for %s: %s\n", maskJID(oldest.jid), redactErr(err))
 		} else {
-			fmt.Printf("Requested history sync for %s (before %s)\n", oldest.jid, oldest.timestamp.Format("2006-01-02 15:04:05"))
+			fmt.Printf("Requested history sync for %s (before %s)\n", maskJID(oldest.jid), oldest.timestamp.Format("2006-01-02 15:04:05"))
 		}
 
 		// Rate limit to avoid flooding (abort promptly on shutdown).

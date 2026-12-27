@@ -140,13 +140,13 @@ func main() {
 					if err == nil {
 						resolvedJID = resolveToPN(client, parsedJID).String()
 					}
-					logger.Infof("Chat %s (resolved: %s) lock status changed to: %v", chatJID, resolvedJID, locked)
+					logger.Infof("Chat %s (resolved: %s) lock status changed to: %v", maskJID(chatJID), maskJID(resolvedJID), locked)
 					if err := messageStore.SetChatLocked(resolvedJID, locked); err != nil {
-						logger.Warnf("Failed to update lock status for %s: %v", resolvedJID, err)
+						logger.Warnf("Failed to update lock status for %s: %s", maskJID(resolvedJID), redactErr(err))
 					}
 					if resolvedJID != chatJID {
 						if err := messageStore.SetChatLocked(chatJID, locked); err != nil {
-							logger.Warnf("Failed to update lock status for %s: %v", chatJID, err)
+							logger.Warnf("Failed to update lock status for %s: %s", maskJID(chatJID), redactErr(err))
 						}
 					}
 				}

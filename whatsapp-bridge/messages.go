@@ -544,7 +544,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Skip if there's no content and no media, but log it so drops are visible
 	if content == "" && mediaType == "" {
 		fmt.Printf("[%s] SKIP live msg id=%s chat=%s from_me=%v type=%s\n",
-			msg.Info.Timestamp.Format("2006-01-02 15:04:05"), msg.Info.ID, chatJID, msg.Info.IsFromMe, messageFieldNames(msg.Message))
+			msg.Info.Timestamp.Format("2006-01-02 15:04:05"), msg.Info.ID, maskJID(chatJID), msg.Info.IsFromMe, messageFieldNames(msg.Message))
 		return
 	}
 
