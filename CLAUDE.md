@@ -52,8 +52,4 @@ For any DEFERRED chats detected, automatically create a Google Calendar reminder
 Show results grouped by category (AWAITING REPLY vs DEFERRED), sorted by most recent, with conversation context from the messages included in each chat.
 
 ## Locked chats
-Locked chats are automatically tracked in the DB (`chats.locked = 1`). Always exclude them from queries by adding `AND c.locked = 0` or equivalent.
-
-## Project-specific conventions
-- The MCP server stays thin — intelligence lives in Claude, not in the server code.
-- Always push to the fork: `origin` = `https://github.com/binnybansal82/whatsapp-mcp.git`
+Locked chats (`chats.locked = 1`) are excluded in bridge endpoints and agent-facing MCP reads, enforced by `whatsapp-bridge/privacy_test.go` and `.cursor/skills/verify-whatsapp-bridge/scripts/verify`.
