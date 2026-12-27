@@ -429,25 +429,38 @@ func removePairingQR(dir string) error {
 // consumePairingQR handles pairing QR events, writing last-qr.txt with 0600
 // permissions on each "code" event and removing it on "success" or channel exit.
 func consumePairingQR(dir string, qrChan <-chan whatsmeow.QRChannelItem, onCode func(string), onErr func(string, error)) bool {
+	return consumePairingQRContext(context.Background(), dir, qrChan, onCode, onErr)
+}
+
+// consumePairingQRContext behaves like consumePairingQR and also exits
+// immediately (removing last-qr.txt) if ctx is cancelled while waiting.
+func consumePairingQRContext(ctx context.Context, dir string, qrChan <-chan whatsmeow.QRChannelItem, onCode func(string), onErr func(string, error)) bool {
 	defer func() {
 		if err := removePairingQR(dir); err != nil && onErr != nil {
 			onErr("remove", err)
 		}
 	}()
-	for evt := range qrChan {
-		if evt.Event == "code" {
-			if onCode != nil {
-				onCode(evt.Code)
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case evt, ok := <-qrChan:
+			if !ok {
+				return false
 			}
-			if err := writePairingQR(dir, evt.Code); err != nil && onErr != nil {
-				onErr("write", err)
+			if evt.Event == "code" {
+				if onCode != nil {
+					onCode(evt.Code)
+				}
+				if err := writePairingQR(dir, evt.Code); err != nil && onErr != nil {
+					onErr("write", err)
+				}
+			} else if evt.Event == "success" {
+				if err := removePairingQR(dir); err != nil && onErr != nil {
+					onErr("remove", err)
+				}
+				return true
 			}
-		} else if evt.Event == "success" {
-			if err := removePairingQR(dir); err != nil && onErr != nil {
-				onErr("remove", err)
-			}
-			return true
 		}
 	}
-	return false
 }

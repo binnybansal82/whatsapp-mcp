@@ -46,10 +46,21 @@ func resolveHistorySender(isFromMe bool, keyParticipant, infoParticipant, chatUs
 }
 
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger, captions *captionWaiters) {
+	handleHistorySyncContext(context.Background(), client, messageStore, historySync, logger, captions)
+}
+
+func handleHistorySyncContext(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger, captions *captionWaiters) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
 
 	syncedCount := 0
 	for _, conversation := range historySync.Data.Conversations {
+		if ctx.Err() != nil {
+			logger.Infof("History sync cancelled after storing %d messages", syncedCount)
+			return
+		}
 		// Parse JID from the conversation
 		if conversation.ID == nil {
 			continue
@@ -68,7 +79,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		var lookupLID func(types.JID) (types.JID, bool)
 		if client != nil && client.Store != nil && client.Store.LIDs != nil {
 			lookupLID = func(pn types.JID) (types.JID, bool) {
-				lid, err := client.Store.LIDs.GetLIDForPN(context.Background(), pn)
+				lid, err := client.Store.LIDs.GetLIDForPN(ctx, pn)
 				if err != nil || lid.IsEmpty() {
 					return types.JID{}, false
 				}
@@ -82,7 +93,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				logger.Warnf("Could not resolve @lid JID %s, skipping conversation", maskJID(chatJID))
 				continue
 			}
-			pn, err := client.Store.LIDs.GetPNForLID(context.Background(), jid)
+			pn, err := client.Store.LIDs.GetPNForLID(ctx, jid)
 			if err == nil && !pn.IsEmpty() {
 				logger.Infof("Resolved @lid JID %s -> %s", maskJID(chatJID), maskJID(pn.String()))
 				chatJID = pn.String()
@@ -98,7 +109,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		}
 
 		// Get appropriate chat name by passing the history sync conversation directly
-		name := GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
+		name := GetChatNameWithContext(ctx, client, messageStore, jid, chatJID, conversation, "", logger)
+		if ctx.Err() != nil {
+			logger.Infof("History sync cancelled after storing %d messages", syncedCount)
+			return
+		}
 
 		// Process messages
 		messages := conversation.Messages
@@ -125,6 +140,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 
 			// Store messages
 			for _, msg := range messages {
+				if ctx.Err() != nil {
+					logger.Infof("History sync cancelled after storing %d messages", syncedCount)
+					return
+				}
 				if msg == nil || msg.Message == nil {
 					continue
 				}

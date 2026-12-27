@@ -120,9 +120,18 @@ func parseProbablySenderJID(raw, chatJID string) types.JID {
 
 // GetChatName determines the appropriate name for a chat based on JID and other info
 func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types.JID, chatJID string, conversation interface{}, sender string, logger waLog.Logger) string {
+	return GetChatNameWithContext(context.Background(), client, messageStore, jid, chatJID, conversation, sender, logger)
+}
+
+// GetChatNameWithContext determines the chat name while honouring ctx for any
+// network or store lookups (such as GetGroupInfo).
+func GetChatNameWithContext(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, jid types.JID, chatJID string, conversation interface{}, sender string, logger waLog.Logger) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// First, check if chat already exists in database with a name
 	var existingName string
-	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
+	err := messageStore.db.QueryRowContext(ctx, "SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
 	if err == nil && existingName != "" {
 		// Chat exists with a name, use that
 		logger.Infof("Using existing chat name for %s: %s", chatJID, existingName)
@@ -169,8 +178,8 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			if client != nil {
-				groupInfo, err := client.GetGroupInfo(context.Background(), jid)
+			if client != nil && ctx.Err() == nil {
+				groupInfo, err := client.GetGroupInfo(ctx, jid)
 				if err == nil && groupInfo.Name != "" {
 					name = groupInfo.Name
 				}
@@ -187,8 +196,8 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		if client != nil && client.Store != nil && client.Store.Contacts != nil {
-			contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
+		if client != nil && client.Store != nil && client.Store.Contacts != nil && ctx.Err() == nil {
+			contact, err := client.Store.Contacts.GetContact(ctx, jid)
 			if err == nil && contact.FullName != "" {
 				name = contact.FullName
 			}

@@ -41,15 +41,18 @@ func main() {
 		}
 		defer messageStore.Close()
 
-		srv, ln, err := startRESTServer(nil, messageStore, cfg, captions)
+		srv, err := startManagedRESTServer(nil, messageStore, cfg, captions)
 		if err != nil {
 			logger.Errorf("Failed to start REST API server: %v", err)
 			os.Exit(1)
 		}
 
-		fmt.Printf("Offline REST server is running on http://%s. Press Ctrl+C to exit.\n", ln.Addr().String())
+		fmt.Printf("Offline REST server is running on http://%s. Press Ctrl+C to exit.\n", srv.ln.Addr().String())
 		<-rootCtx.Done()
-		shutdownBridge(srv, bg, nil, func() { _ = messageStore.Close() }, defaultShutdownTimeout)
+		stopSignals()
+		if !shutdownBridge(srv, bg, nil, func() { _ = messageStore.Close() }, defaultShutdownTimeout) {
+			logger.Warnf("Shutdown timed out waiting for active work")
+		}
 		return
 	}
 
@@ -107,7 +110,7 @@ func main() {
 
 		case *events.HistorySync:
 			// Process history sync events
-			handleHistorySync(client, messageStore, v, logger, captions)
+			handleHistorySyncContext(rootCtx, client, messageStore, v, logger, captions)
 
 		case *events.AppState:
 			if len(v.Index) >= 2 && v.Index[0] == "lock" {
@@ -187,14 +190,21 @@ func main() {
 	if client.Store.ID == nil {
 		// No ID stored, this is a new client, need to pair with phone
 		qrChan, _ := client.GetQRChannel(rootCtx)
-		err = client.Connect()
+		err = client.ConnectContext(rootCtx)
 		if err != nil {
+			if rootCtx.Err() != nil {
+				stopSignals()
+				_ = removePairingQR(cfg.StoreDir)
+				shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+				return
+			}
 			logger.Errorf("Failed to connect: %v", err)
 			return
 		}
 
 		// Print QR code for pairing with phone; ensure last-qr.txt is removed once pairing finishes or exits.
-		if consumePairingQR(
+		if consumePairingQRContext(
+			rootCtx,
 			cfg.StoreDir,
 			qrChan,
 			func(code string) {
@@ -213,6 +223,7 @@ func main() {
 		case <-connected:
 			fmt.Println("\nSuccessfully connected and authenticated!")
 		case <-rootCtx.Done():
+			stopSignals()
 			_ = removePairingQR(cfg.StoreDir)
 			shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
 			return
@@ -227,8 +238,13 @@ func main() {
 		if err := removePairingQR(cfg.StoreDir); err != nil {
 			logger.Warnf("Failed to remove stale pairing QR file: %v", err)
 		}
-		err = client.Connect()
+		err = client.ConnectContext(rootCtx)
 		if err != nil {
+			if rootCtx.Err() != nil {
+				stopSignals()
+				shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+				return
+			}
 			logger.Errorf("Failed to connect: %v", err)
 			return
 		}
@@ -237,6 +253,7 @@ func main() {
 
 	// Wait a moment for connection to stabilize
 	if !sleepContext(rootCtx, 2*time.Second) {
+		stopSignals()
 		shutdownBridge(nil, bg, disconnectClient, closeStores, defaultShutdownTimeout)
 		return
 	}
@@ -251,7 +268,7 @@ func main() {
 
 	// Start REST API server. In production (non-offline) mode, keep WhatsApp
 	// event ingestion running even if the REST listener fails to bind.
-	srv, _, err := startRESTServer(client, messageStore, cfg, captions)
+	srv, err := startManagedRESTServer(client, messageStore, cfg, captions)
 	if err != nil {
 		logger.Errorf("Failed to start REST API server on 127.0.0.1:%d (WhatsApp ingestion will continue): %v", cfg.Port, err)
 	}
@@ -263,6 +280,9 @@ func main() {
 	}
 
 	<-rootCtx.Done()
+	stopSignals()
 	fmt.Println("Disconnecting...")
-	shutdownBridge(srv, bg, disconnectClient, closeStores, defaultShutdownTimeout)
+	if !shutdownBridge(srv, bg, disconnectClient, closeStores, defaultShutdownTimeout) {
+		logger.Warnf("Shutdown timed out waiting for active work")
+	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -21,6 +22,57 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 		return false
 	case <-timer.C:
 		return true
+	}
+}
+
+// managedHTTPServer wraps an *http.Server with a cancellable request base
+// context and an in-flight handler WaitGroup so shutdown can drain gracefully
+// first, then cancel lingering handlers and wait for them to unwind before
+// disconnecting or closing storage.
+type managedHTTPServer struct {
+	server     *http.Server
+	ln         net.Listener
+	cancelReqs context.CancelFunc
+	wg         sync.WaitGroup
+}
+
+func newManagedHTTPServer(handler http.Handler) *managedHTTPServer {
+	reqCtx, cancelReqs := context.WithCancel(context.Background())
+	m := &managedHTTPServer{
+		cancelReqs: cancelReqs,
+	}
+	tracked := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m.wg.Add(1)
+		defer m.wg.Done()
+		handler.ServeHTTP(w, r)
+	})
+	m.server = &http.Server{
+		Handler:     tracked,
+		BaseContext: func(net.Listener) context.Context { return reqCtx },
+	}
+	return m
+}
+
+func (m *managedHTTPServer) waitHandlers(timeout time.Duration) bool {
+	if m == nil {
+		return true
+	}
+	done := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -99,16 +151,20 @@ func (b *bgTracker) CancelAndWait(timeout time.Duration) bool {
 }
 
 // shutdownBridge performs ordered graceful shutdown:
-//  1. Stop accepting new HTTP requests and drain in-flight requests (while
-//     simultaneously signalling background tasks to stop).
-//  2. Wait for tracked background work to finish within timeout.
-//  3. Disconnect the WhatsApp client (if any).
-//  4. Close storage handles (if any).
+//  1. Cancel background tasks so they begin unwinding immediately.
+//  2. Stop accepting new HTTP requests and drain in-flight requests up to
+//     timeout without cancelling their request context yet. If graceful drain
+//     times out, cancel the server's request BaseContext, close lingering
+//     connections, and wait for active handlers to unwind.
+//  3. Wait for tracked background work to finish within timeout.
+//  4. Disconnect the WhatsApp client (if any).
+//  5. Close storage handles only after active HTTP handlers and background
+//     tasks have exited (so storage is never closed out from under active work).
 //
-// Returns true if HTTP shutdown succeeded without error and all background
-// tasks finished before timeout.
+// Returns true if all active handlers and background tasks exited cleanly
+// before storage was closed.
 func shutdownBridge(
-	srv *http.Server,
+	srv *managedHTTPServer,
 	bg *bgTracker,
 	disconnect func(),
 	closeStorage func(),
@@ -123,13 +179,25 @@ func shutdownBridge(
 		bg.Cancel()
 	}
 
-	httpOK := true
-	if srv != nil {
+	httpDrained := true
+	if srv != nil && srv.server != nil {
 		httpCtx, cancel := context.WithTimeout(context.Background(), timeout)
-		if err := srv.Shutdown(httpCtx); err != nil {
-			httpOK = false
-		}
+		err := srv.server.Shutdown(httpCtx)
 		cancel()
+		if err != nil {
+			// Graceful drain expired: cancel active handlers' request context,
+			// force-close lingering sockets, and wait for handlers to unwind.
+			if srv.cancelReqs != nil {
+				srv.cancelReqs()
+			}
+			_ = srv.server.Close()
+			httpDrained = srv.waitHandlers(timeout)
+		} else {
+			if srv.cancelReqs != nil {
+				srv.cancelReqs()
+			}
+			httpDrained = srv.waitHandlers(timeout)
+		}
 	}
 
 	bgDone := true
@@ -140,8 +208,18 @@ func shutdownBridge(
 	if disconnect != nil {
 		disconnect()
 	}
-	if closeStorage != nil {
+
+	// If anything was still unwinding when disconnect ran, give it one brief
+	// chance to exit after network disconnection before closing storage.
+	if !httpDrained && srv != nil {
+		httpDrained = srv.waitHandlers(timeout)
+	}
+	if !bgDone && bg != nil {
+		bgDone = bg.CancelAndWait(timeout)
+	}
+
+	if httpDrained && bgDone && closeStorage != nil {
 		closeStorage()
 	}
-	return httpOK && bgDone
+	return httpDrained && bgDone
 }

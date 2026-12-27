@@ -81,8 +81,8 @@ if [ ! -f "$PREV" ] || [ "$(cat "$PREV")" != "$STATE" ]; then
   printf '%s' "$STATE" > "$PREV"
 fi
 
-# External heartbeat: ping only when both pipes are healthy and logged in. URL file is secret; never log it.
+# External heartbeat: ping only when both pipes are logged in. URL file is secret; never log it.
 HB="${WHATSAPP_HEARTBEAT_FILE:-$HOME/.config/whatsapp-heartbeat/ping-url}"
-if [ -f "$HB" ] && logged_in "$(status 8080)" && logged_in "$(status 8081)"; then
+if [ -f "$HB" ] && curl -s -m 5 http://127.0.0.1:8080/api/status | grep -q '"logged_in":true' && curl -s -m 5 http://127.0.0.1:8081/api/status | grep -q '"logged_in":true'; then
   curl -fsS -m 10 --retry 3 -o /dev/null "$(cat "$HB")" >/dev/null 2>&1 && echo ok > /tmp/wa-heartbeat.last || echo fail > /tmp/wa-heartbeat.last
 fi

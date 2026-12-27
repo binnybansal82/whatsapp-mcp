@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,9 @@ import (
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 type pipeAddr string
@@ -91,8 +95,9 @@ func TestShutdownBridgeOrderAndCleanup(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	ln := newPipeListener()
-	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
+	srv := newManagedHTTPServer(mux)
+	srv.ln = ln
+	go func() { _ = srv.server.Serve(ln) }()
 
 	bg := newBGTracker(context.Background())
 
@@ -347,5 +352,173 @@ func TestRefetchCaptionExitsPromptlyOnContextCancel(t *testing.T) {
 
 	if _, leaked := captions.load(liveCaptionWaitKey{chatJID: chatJID, messageID: "CANCEL_CAP_1"}); leaked {
 		t.Fatal("waiter key leaked in captionWaiters after cancellation")
+	}
+}
+
+func TestShutdownBridgeCancelsSlowHandlerOnDrainTimeout(t *testing.T) {
+	store, err := NewMessageStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	handlerStarted := make(chan struct{})
+	var mu sync.Mutex
+	var events []string
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/long-wait", func(w http.ResponseWriter, r *http.Request) {
+		close(handlerStarted)
+		<-r.Context().Done()
+		// Touch store before exiting to prove storage is still open until handler exits.
+		if _, err := store.GetChats(); err != nil {
+			t.Errorf("store closed while handler was still unwinding: %v", err)
+		}
+		record("handler_exited")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+
+	ln := newPipeListener()
+	srv := newManagedHTTPServer(mux)
+	srv.ln = ln
+	go func() { _ = srv.server.Serve(ln) }()
+
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{DialContext: ln.DialContext},
+	}
+	go func() {
+		resp, err := client.Get("http://bridge.local/long-wait")
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-handlerStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow handler to start")
+	}
+
+	ok := shutdownBridge(
+		srv,
+		newBGTracker(context.Background()),
+		func() { record("disconnect") },
+		func() {
+			record("close_storage")
+			_ = store.Close()
+		},
+		80*time.Millisecond,
+	)
+	if !ok {
+		t.Fatal("shutdownBridge returned false after handler unwound on context cancel")
+	}
+
+	mu.Lock()
+	got := append([]string(nil), events...)
+	mu.Unlock()
+	want := []string{"handler_exited", "disconnect", "close_storage"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("shutdown order = %v, want %v", got, want)
+	}
+}
+
+func TestConsumePairingQRContextExitsOnCancel(t *testing.T) {
+	dir := t.TempDir()
+	qrChan := make(chan whatsmeow.QRChannelItem, 1)
+	qrChan <- whatsmeow.QRChannelItem{Event: "code", Code: "synthetic-qr-pending"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	codeSeen := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() {
+		done <- consumePairingQRContext(ctx, dir, qrChan, func(string) {
+			close(codeSeen)
+		}, nil)
+	}()
+
+	select {
+	case <-codeSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for QR code event")
+	}
+
+	cancel()
+	select {
+	case paired := <-done:
+		if paired {
+			t.Fatal("consumePairingQRContext returned true on cancellation, want false")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("consumePairingQRContext did not exit promptly on context cancel")
+	}
+
+	if _, err := os.Stat(pairingQRPath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("expected pairing QR file to be removed on cancel, got err=%v", err)
+	}
+}
+
+func TestHandleHistorySyncContextCancelsBetweenConversations(t *testing.T) {
+	store, err := NewMessageStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewMessageStore: %v", err)
+	}
+	defer store.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	conv1 := "15550100801@s.whatsapp.net"
+	conv2 := "15550100802@s.whatsapp.net"
+	histEvt := &events.HistorySync{
+		Data: &waProto.HistorySync{
+			Conversations: []*waProto.Conversation{
+				{
+					ID: proto.String(conv1),
+					Messages: []*waProto.HistorySyncMsg{
+						{
+							Message: &waProto.WebMessageInfo{
+								Key: &waProto.MessageKey{
+									RemoteJID: proto.String(conv1),
+									ID:        proto.String("CANCEL-HIST-1"),
+								},
+								MessageTimestamp: proto.Uint64(1700060000),
+								Message:          &waProto.Message{Conversation: proto.String("should not store")},
+							},
+						},
+					},
+				},
+				{
+					ID: proto.String(conv2),
+					Messages: []*waProto.HistorySyncMsg{
+						{
+							Message: &waProto.WebMessageInfo{
+								Key: &waProto.MessageKey{
+									RemoteJID: proto.String(conv2),
+									ID:        proto.String("CANCEL-HIST-2"),
+								},
+								MessageTimestamp: proto.Uint64(1700060001),
+								Message:          &waProto.Message{Conversation: proto.String("should not store")},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	handleHistorySyncContext(ctx, nil, store, histEvt, waLog.Noop, nil)
+
+	chats, err := store.GetChats()
+	if err != nil {
+		t.Fatalf("GetChats: %v", err)
+	}
+	if len(chats) != 0 {
+		t.Fatalf("expected 0 chats stored after cancelled history sync, got %d", len(chats))
 	}
 }

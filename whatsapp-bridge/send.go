@@ -128,10 +128,10 @@ func recordSentMessage(sc sendClient, messageStore *MessageStore, recipientJID t
 
 // Function to send a WhatsApp message and record it in messages.db.
 func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, recipient string, message string, mediaPath string) (bool, string) {
-	return sendWhatsAppMessageWithClient(whatsmeowSendClient{client: client}, messageStore, cfg, recipient, message, mediaPath)
+	return sendWhatsAppMessageWithClient(context.Background(), whatsmeowSendClient{client: client}, messageStore, cfg, recipient, message, mediaPath)
 }
 
-func sendWhatsAppMessageWithClient(sc sendClient, messageStore *MessageStore, cfg bridgeConfig, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessageWithClient(ctx context.Context, sc sendClient, messageStore *MessageStore, cfg bridgeConfig, recipient string, message string, mediaPath string) (bool, string) {
 	if sc == nil || !sc.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -237,7 +237,7 @@ func sendWhatsAppMessageWithClient(sc sendClient, messageStore *MessageStore, cf
 		}
 
 		// Upload media to WhatsApp servers
-		resp, err := sc.Upload(context.Background(), mediaData, mediaType)
+		resp, err := sc.Upload(ctx, mediaData, mediaType)
 		if err != nil {
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
@@ -318,7 +318,7 @@ func sendWhatsAppMessageWithClient(sc sendClient, messageStore *MessageStore, cf
 	}
 
 	// Send message
-	sendResp, err := sc.SendMessage(context.Background(), recipientJID, msg)
+	sendResp, err := sc.SendMessage(ctx, recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)

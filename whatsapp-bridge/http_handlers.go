@@ -208,7 +208,7 @@ func newSendHandler(sc sendClient, messageStore *MessageStore, cfg bridgeConfig)
 		fmt.Printf("Send request to=%s text_len=%d media=%v\n", maskJID(req.Recipient), len(req.Message), req.MediaPath != "")
 
 		// Send the message and persist it to messages.db on success
-		success, message := sendWhatsAppMessageWithClient(sc, messageStore, cfg, req.Recipient, req.Message, req.MediaPath)
+		success, message := sendWhatsAppMessageWithClient(r.Context(), sc, messageStore, cfg, req.Recipient, req.Message, req.MediaPath)
 		fmt.Printf("Send result to=%s success=%v\n", maskJID(req.Recipient), success)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -522,6 +522,14 @@ func newRESTMux(client *whatsmeow.Client, messageStore *MessageStore, cfg bridge
 // Start a REST API server to expose the WhatsApp client functionality.
 // Port 0 binds an OS-assigned ephemeral loopback port (127.0.0.1:0).
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, captions *captionWaiters) (*http.Server, net.Listener, error) {
+	managed, err := startManagedRESTServer(client, messageStore, cfg, captions)
+	if err != nil {
+		return nil, nil, err
+	}
+	return managed.server, managed.ln, nil
+}
+
+func startManagedRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg bridgeConfig, captions *captionWaiters) (*managedHTTPServer, error) {
 	if cfg.Token == "" {
 		if cfg.AllowUnauthenticated {
 			fmt.Println("auth: BRIDGE_TOKEN is empty; BRIDGE_ALLOW_UNAUTHENTICATED enabled (local dev/test only)")
@@ -533,17 +541,18 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, cfg b
 	serverAddr := fmt.Sprintf("127.0.0.1:%d", cfg.Port)
 	ln, err := net.Listen("tcp", serverAddr)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	srv := &http.Server{Handler: mux}
+	managed := newManagedHTTPServer(mux)
+	managed.ln = ln
 	fmt.Printf("REST API server listening on http://%s\n", ln.Addr().String())
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := managed.server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
 
-	return srv, ln, nil
+	return managed, nil
 }
